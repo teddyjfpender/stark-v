@@ -233,14 +233,15 @@ impl Tracer {
         self.merkle = MerkleTable::new();
         self.poseidon2 = Poseidon2Table::new();
 
-        // Create program leaves
+        // Create program leaves (2 per row: value_0 at addr, value_1 at addr+1)
         let program_rows = decode_program(memory, layout)?;
         let mut program_leaves: FxHashMap<u32, MerkleValue> = FxHashMap::default();
         for row in &program_rows {
-            for limb in 0..4u32 {
-                let idx = row.addr + limb;
-                program_leaves.insert(idx, MerkleValue::new(row.values[limb as usize], 1));
-            }
+            // Pack according to AIR format: opcode + 256*reg1 + 8192*reg2
+            let value_0 = row.values[0] + (row.values[1] << 8) + (row.values[2] << 13);
+            let value_1 = row.values[3];
+            program_leaves.insert(row.addr, MerkleValue::new(value_0, 1));
+            program_leaves.insert(row.addr + 1, MerkleValue::new(value_1, 1));
         }
 
         // Create memory leaves
@@ -269,18 +270,21 @@ impl Tracer {
 
             mem_entries.push((addr, initial_word, final_word, final_clk));
 
-            for limb in 0..4u32 {
-                let idx = addr + limb;
-                if include_initial {
-                    rw_initial_leaves.insert(
-                        idx,
-                        MerkleValue::new(initial_bytes[limb as usize] as u32, 1),
-                    );
-                }
-                if include_final {
-                    rw_final_leaves
-                        .insert(idx, MerkleValue::new(final_bytes[limb as usize] as u32, 1));
-                }
+            // Create 2x16-bit leaves (instead of 4x8-bit)
+            let initial_value_0 =
+                (initial_bytes[0] as u32) | ((initial_bytes[1] as u32) << 8);
+            let initial_value_1 =
+                (initial_bytes[2] as u32) | ((initial_bytes[3] as u32) << 8);
+            let final_value_0 = (final_bytes[0] as u32) | ((final_bytes[1] as u32) << 8);
+            let final_value_1 = (final_bytes[2] as u32) | ((final_bytes[3] as u32) << 8);
+
+            if include_initial {
+                rw_initial_leaves.insert(addr, MerkleValue::new(initial_value_0, 1));
+                rw_initial_leaves.insert(addr + 1, MerkleValue::new(initial_value_1, 1));
+            }
+            if include_final {
+                rw_final_leaves.insert(addr, MerkleValue::new(final_value_0, 1));
+                rw_final_leaves.insert(addr + 1, MerkleValue::new(final_value_1, 1));
             }
         }
 
@@ -292,7 +296,7 @@ impl Tracer {
         let (rw_final_nodes, rw_final_root) =
             build_partial_merkle_tree(&rw_final_leaves, &mut self.poseidon2);
 
-        // Create memory trace
+        // Create memory trace (2x16-bit packed values)
         for (addr, initial_word, final_word, final_clk) in mem_entries {
             let is_input = layout.is_input_addr(addr);
             let is_output = layout.is_output_addr(addr);
@@ -301,14 +305,18 @@ impl Tracer {
             let initial_bytes = initial_word.to_le_bytes();
             let final_bytes = final_word.to_le_bytes();
 
+            // Pack 4 bytes into 2x16-bit values
+            let initial_value_0 = (initial_bytes[0] as u32) | ((initial_bytes[1] as u32) << 8);
+            let initial_value_1 = (initial_bytes[2] as u32) | ((initial_bytes[3] as u32) << 8);
+            let final_value_0 = (final_bytes[0] as u32) | ((final_bytes[1] as u32) << 8);
+            let final_value_1 = (final_bytes[2] as u32) | ((final_bytes[3] as u32) << 8);
+
             if include_initial {
                 self.memory.push(
                     addr,
                     0,
-                    initial_bytes[0] as u32,
-                    initial_bytes[1] as u32,
-                    initial_bytes[2] as u32,
-                    initial_bytes[3] as u32,
+                    initial_value_0,
+                    initial_value_1,
                     1,
                     rw_initial_root,
                 );
@@ -318,25 +326,26 @@ impl Tracer {
                 self.memory.push(
                     addr,
                     final_clk,
-                    final_bytes[0] as u32,
-                    final_bytes[1] as u32,
-                    final_bytes[2] as u32,
-                    final_bytes[3] as u32,
+                    final_value_0,
+                    final_value_1,
                     M31_P - 1,
                     rw_final_root,
                 );
             }
         }
 
-        // Create program trace
+        // Create program trace (packed format for AIR)
+        // value_0 = opcode_id + 256*reg1 + 8192*reg2
+        // value_1 = reg3/imm
         for row in &program_rows {
             let read_count = self.program_reads.get(&row.addr).copied().unwrap_or(0);
+            // Pack according to AIR format: opcode + 256*reg1 + 8192*reg2
+            let value_0 = row.values[0] + (row.values[1] << 8) + (row.values[2] << 13);
+            let value_1 = row.values[3];
             self.program.push(
                 row.addr,
-                row.values[0],
-                row.values[1],
-                row.values[2],
-                row.values[3],
+                value_0,
+                value_1,
                 read_count,
                 program_root,
             );

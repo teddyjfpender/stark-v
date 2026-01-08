@@ -244,11 +244,11 @@ fn generate_debug_field(field: &Ident) -> proc_macro2::TokenStream {
 
 /// Flatten field identifiers for prover columns.
 /// Enabler is the first column only if `include_enabler` is true.
-/// Access fields expand to 10 columns:
+/// Access fields expand to 6 columns:
 /// - addr (1 column)
-/// - prev_0..prev_3 (4 limbs for u32 value)
+/// - prev_0..prev_1 (2 limbs of 16-bit for u32 value)
 /// - clk_prev (1 column)
-/// - next_0..next_3 (4 limbs for u32 value)
+/// - next_0..next_1 (2 limbs of 16-bit for u32 value)
 fn flatten_fields(fields: &[Ident], include_enabler: bool) -> Vec<Ident> {
     let mut result = Vec::new();
 
@@ -260,15 +260,15 @@ fn flatten_fields(fields: &[Ident], include_enabler: bool) -> Vec<Ident> {
     for field in fields {
         let name = field.to_string();
         if is_access_field(&name) {
-            // Access fields expand to 10 columns with limbed prev/next
+            // Access fields expand to 6 columns with limbed prev/next (2x16-bit)
             result.push(format_ident!("{}_addr", name));
-            // prev as 4 u8 limbs (little-endian)
-            for i in 0usize..4 {
+            // prev as 2 u16 limbs (little-endian)
+            for i in 0usize..2 {
                 result.push(format_ident!("{}_prev_{}", name, i));
             }
             result.push(format_ident!("{}_clk_prev", name));
-            // next as 4 u8 limbs (little-endian)
-            for i in 0usize..4 {
+            // next as 2 u16 limbs (little-endian)
+            for i in 0usize..2 {
                 result.push(format_ident!("{}_next_{}", name, i));
             }
         } else {
@@ -294,7 +294,7 @@ fn trace_columns_len(fields: &[Ident], include_enabler: bool) -> usize {
 
 /// Generate the into_columns body that splits u32 values into limbs.
 /// This handles the conversion from the trace table's u32 storage to
-/// the prover's limbed representation.
+/// the prover's limbed representation (2x16-bit limbs).
 /// Enabler is the first column only if `include_enabler` is true.
 fn generate_into_columns_body(fields: &[Ident], include_enabler: bool) -> proc_macro2::TokenStream {
     let mut column_exprs = Vec::new();
@@ -315,14 +315,14 @@ fn generate_into_columns_body(fields: &[Ident], include_enabler: bool) -> proc_m
             // addr column
             column_exprs.push(quote! { self.#addr });
 
-            // prev as 4 limbs (little-endian: limb 0 is least significant byte)
-            for i in 0u8..4 {
-                let shift = i * 8;
+            // prev as 2 limbs (little-endian: limb 0 is least significant 16 bits)
+            for i in 0u8..2 {
+                let shift = i * 16;
                 column_exprs.push(quote! {
                     {
                         let mut v = simd::AlignedVec::with_capacity(self.#prev.len());
                         for val in self.#prev.iter() {
-                            v.push(((val >> #shift) & 0xFF) as u32);
+                            v.push(((val >> #shift) & 0xFFFF) as u32);
                         }
                         v
                     }
@@ -332,14 +332,14 @@ fn generate_into_columns_body(fields: &[Ident], include_enabler: bool) -> proc_m
             // clk_prev column
             column_exprs.push(quote! { self.#clk_prev });
 
-            // next as 4 limbs (little-endian: limb 0 is least significant byte)
-            for i in 0u8..4 {
-                let shift = i * 8;
+            // next as 2 limbs (little-endian: limb 0 is least significant 16 bits)
+            for i in 0u8..2 {
+                let shift = i * 16;
                 column_exprs.push(quote! {
                     {
                         let mut v = simd::AlignedVec::with_capacity(self.#next.len());
                         for val in self.#next.iter() {
-                            v.push(((val >> #shift) & 0xFF) as u32);
+                            v.push(((val >> #shift) & 0xFFFF) as u32);
                         }
                         v
                     }
@@ -636,7 +636,7 @@ fn generate_table(opcode: &OpcodeDef) -> proc_macro2::TokenStream {
             /// Consumes the table and returns columns as a Vec in canonical order.
             /// Order matches the column struct field order.
             #[doc = #into_columns_doc]
-            /// Access fields have prev/next split into 4 u8 limbs (little-endian).
+            /// Access fields have prev/next split into 2 u16 limbs (little-endian).
             pub fn into_columns(self) -> Vec<simd::AlignedVec<u32>> {
                 #into_columns_body
             }

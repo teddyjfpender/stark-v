@@ -1,4 +1,6 @@
 //! AIR component for Less Than Imm (slti/sltiu) - airs.md Section 6
+//!
+//! Updated for 2x16-bit limb migration.
 
 use crate::add_to_relation;
 use num_traits::{One, Zero};
@@ -41,40 +43,33 @@ impl FrameworkEval for Eval {
             + cols.opcode_sltiu_flag.clone()
                 * E::F::from(BaseField::from_u32_unchecked(Opcode::Sltiu as u32));
 
+        // Immediate value: 12-bit field split as imm_0 (8 bits) + imm_1 (3 bits) + imm_msb (1 bit sign)
         let imm = cols.imm_0.clone()
             + pow2::<E>(8) * cols.imm_1.clone()
             + pow2::<E>(11) * cols.imm_msb.clone();
-        let sext_imm_0 = cols.imm_0.clone();
-        let sext_imm_1 = cols.imm_1.clone() + pow2::<E>(3) * pow2::<E>(5) * cols.imm_msb.clone()
-            - pow2::<E>(3) * cols.imm_msb.clone();
-        let sext_imm_2 = (pow2::<E>(8) - E::F::one()) * cols.imm_msb.clone();
-        let sext_imm_3 = sext_imm_2.clone();
-        let sext_imm = [
-            sext_imm_0.clone(),
-            sext_imm_1.clone(),
-            sext_imm_2.clone(),
-            sext_imm_3.clone(),
-        ];
 
-        let sext_imm_msl_felt = cols.opcode_sltiu_flag.clone() * sext_imm_3.clone()
+        // Sign-extend immediate to 32-bit (2x16-bit limbs)
+        // sext_imm_0 = lower 16 bits: imm_0 (8 bits) + imm_1 (3 bits) + sign extension (5 bits)
+        // sext_imm_1 = upper 16 bits: all sign bits
+        let sext_imm_0 = cols.imm_0.clone()
+            + pow2::<E>(8) * cols.imm_1.clone()
+            + pow2::<E>(11) * (pow2::<E>(5) - E::F::one()) * cols.imm_msb.clone();
+        let sext_imm_1 = (pow2::<E>(16) - E::F::one()) * cols.imm_msb.clone();
+        let sext_imm = [sext_imm_0.clone(), sext_imm_1.clone()];
+
+        // For signed comparison, the MSL felt needs sign adjustment
+        // sext_imm_msl_felt: for sltiu (unsigned), use sext_imm_1 as-is (0 or 0xFFFF)
+        //                    for slti (signed), use -imm_msb (0 or M31_P-1 = -1 in field)
+        // When imm_msb=1: sext_imm_1=0xFFFF, and limb16_to_signed_felt(0xFFFF) = M31_P - 1 = -1
+        let sext_imm_msl_felt = cols.opcode_sltiu_flag.clone() * sext_imm_1.clone()
             - cols.opcode_slti_flag.clone() * cols.imm_msb.clone();
 
-        let rs1 = [
-            cols.rs1_next_0.clone(),
-            cols.rs1_next_1.clone(),
-            cols.rs1_next_2.clone(),
-            cols.rs1_next_3.clone(),
-        ];
-        let diff_markers = [
-            cols.diff_marker_0.clone(),
-            cols.diff_marker_1.clone(),
-            cols.diff_marker_2.clone(),
-            cols.diff_marker_3.clone(),
-        ];
-        let prefix_sum_final = diff_markers[0].clone()
-            + diff_markers[1].clone()
-            + diff_markers[2].clone()
-            + diff_markers[3].clone();
+        // rs1 value as 2x16-bit limbs
+        let rs1 = [cols.rs1_next_0.clone(), cols.rs1_next_1.clone()];
+
+        // Diff markers for 2 limbs
+        let diff_markers = [cols.diff_marker_0.clone(), cols.diff_marker_1.clone()];
+        let prefix_sum_final = diff_markers[0].clone() + diff_markers[1].clone();
 
         let two = E::F::one() + E::F::one();
 
@@ -95,18 +90,20 @@ impl FrameworkEval for Eval {
         // imm_msb is boolean
         eval.add_constraint(cols.imm_msb.clone() * (E::F::one() - cols.imm_msb.clone()));
 
-        // msl are the most significant limbs as felts
-        let rs1_msl_gap = rs1[3].clone() - cols.rs1_msl_felt.clone();
-        eval.add_constraint(rs1_msl_gap.clone() * (pow2::<E>(8) - rs1_msl_gap));
+        // rs1_msl_felt must match the actual MSL (upper 16-bit limb)
+        let rs1_msl_gap = rs1[1].clone() - cols.rs1_msl_felt.clone();
+        eval.add_constraint(rs1_msl_gap.clone() * (pow2::<E>(16) - rs1_msl_gap));
 
-        // diff markers are boolean and sum correctly
+        // diff markers are boolean
         for marker in diff_markers.iter() {
             eval.add_constraint(marker.clone() * (E::F::one() - marker.clone()));
         }
 
+        // Comparison logic: iterate from MSL (index 1) to LSL (index 0)
         let mut prefix_sum = E::F::zero();
         for (i, marker) in diff_markers.iter().enumerate().rev() {
-            let limb_diff = if i == 3 {
+            let limb_diff = if i == 1 {
+                // MSL comparison uses felt values for sign handling
                 sext_imm_msl_felt.clone() - cols.rs1_msl_felt.clone()
             } else {
                 sext_imm[i].clone() - rs1[i].clone()
@@ -131,27 +128,27 @@ impl FrameworkEval for Eval {
         // LogUp Relations (Section 6.3 from airs.md)
         // =====================================================================
 
-        // Program access (I-type): - enabler * Program(pc, expected_opcode_id, rd_idx, rs1_idx, imm)
+        // Program access (I-type): - enabler * Program(pc, inst_value_0, inst_value_1)
+        // Pack: inst_value_0 = opcode_id + 256 * rd_addr + 8192 * rs1_addr, inst_value_1 = imm
+        let inst_value_0 = expected_opcode_id.clone()
+            + pow2::<E>(8) * cols.rd_addr.clone()
+            + pow2::<E>(13) * cols.rs1_addr.clone();
         add_to_relation!(
             eval,
             self.relations.program_access,
             -enabler.clone(),
             cols.pc,
-            expected_opcode_id.clone(),
-            cols.rd_addr,
-            cols.rs1_addr,
+            inst_value_0,
             imm.clone()
         );
 
-        // Range check imm and range check rs1_msl_felt with sign consideration
-        // - RC_8_8_4(rs1_msl_felt + opcode_slti_flag * 2^(8-1), imm_0, 2*imm_1)
+        // Range check rs1_msl_felt with sign consideration using range_check_16
+        // For signed comparison, add 2^15 to convert signed to unsigned range
         add_to_relation!(
             eval,
-            self.relations.range_check_8_8_4,
+            self.relations.range_check_16,
             -enabler.clone(),
-            cols.rs1_msl_felt.clone() + cols.opcode_slti_flag.clone() * pow2::<E>(7),
-            cols.imm_0,
-            two.clone() * cols.imm_1.clone()
+            cols.rs1_msl_felt.clone() + cols.opcode_slti_flag.clone() * pow2::<E>(15)
         );
 
         // Register state transition
@@ -172,8 +169,7 @@ impl FrameworkEval for Eval {
             cols.clk.clone() + E::F::one()
         );
 
-        // Read from rs1
-        // - enabler * Memory(REG_AS, rs1_idx, rs1_prev_clk, rs1[0..3])
+        // Read from rs1: Memory(REG_AS, rs1_idx, clk_prev, limb_0, limb_1)
         add_to_relation!(
             eval,
             self.relations.memory_access,
@@ -182,11 +178,9 @@ impl FrameworkEval for Eval {
             cols.rs1_addr,
             cols.rs1_clk_prev,
             cols.rs1_prev_0,
-            cols.rs1_prev_1,
-            cols.rs1_prev_2,
-            cols.rs1_prev_3
+            cols.rs1_prev_1
         );
-        // + enabler * Memory(REG_AS, rs1_idx, clk, rs1[0..3])
+        // Write to rs1 (read-back): Memory(REG_AS, rs1_idx, clk, limb_0, limb_1)
         add_to_relation!(
             eval,
             self.relations.memory_access,
@@ -195,9 +189,7 @@ impl FrameworkEval for Eval {
             cols.rs1_addr,
             cols.clk,
             cols.rs1_next_0,
-            cols.rs1_next_1,
-            cols.rs1_next_2,
-            cols.rs1_next_3
+            cols.rs1_next_1
         );
         // - RC_20(clk - rs1_prev_clk)
         add_to_relation!(
@@ -216,8 +208,7 @@ impl FrameworkEval for Eval {
             cols.diff_val.clone() - E::F::one()
         );
 
-        // Write to rd
-        // - enabler * Memory(REG_AS, rd_idx, rd_prev_clk, rd_prev[0..3])
+        // Read from rd: Memory(REG_AS, rd_idx, rd_clk_prev, limb_0, limb_1)
         add_to_relation!(
             eval,
             self.relations.memory_access,
@@ -226,11 +217,9 @@ impl FrameworkEval for Eval {
             cols.rd_addr,
             cols.rd_clk_prev,
             cols.rd_prev_0,
-            cols.rd_prev_1,
-            cols.rd_prev_2,
-            cols.rd_prev_3
+            cols.rd_prev_1
         );
-        // + enabler * Memory(REG_AS, rd_idx, clk, cmp_result, 0, 0, 0)
+        // Write to rd: Memory(REG_AS, rd_idx, clk, cmp_result, 0)
         add_to_relation!(
             eval,
             self.relations.memory_access,
@@ -239,8 +228,6 @@ impl FrameworkEval for Eval {
             cols.rd_addr,
             cols.clk,
             cols.cmp_result,
-            E::F::zero(),
-            E::F::zero(),
             E::F::zero()
         );
         // - RC_20(clk - rd_prev_clk)

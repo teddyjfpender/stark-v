@@ -35,6 +35,8 @@ impl FrameworkEval for Eval {
         let cols = LuiColumns::from_eval(&mut eval);
 
         // Section 9.2: Variables
+        // LUI immediate encoding: imm = imm_0 + imm_1 * 2^4 + imm_2 * 2^12
+        // where imm_0 is 4 bits, imm_1 is 8 bits, imm_2 is 8 bits (total 20 bits)
         let imm = cols.imm_0.clone()
             + pow2::<E>(4) * cols.imm_1.clone()
             + pow2::<E>(12) * cols.imm_2.clone();
@@ -50,16 +52,16 @@ impl FrameworkEval for Eval {
         // LogUp Relations (Section 9.3 from airs.md)
         // =====================================================================
 
-        // Program access (U-type): - enabler * Program(pc, opcode_lui_id, rd_idx, imm, 0)
+        // Program access (U-type): - enabler * Program(pc, inst_value_0, inst_value_1)
+        // Pack opcode_id and rd_addr into inst_value_0, imm into inst_value_1
+        let inst_value_0 = opcode_lui_id.clone() + pow2::<E>(8) * cols.rd_addr.clone();
         add_to_relation!(
             eval,
             self.relations.program_access,
             -cols.enabler.clone(),
             cols.pc,
-            opcode_lui_id.clone(),
-            cols.rd_addr,
-            imm.clone(),
-            E::F::zero()
+            inst_value_0,
+            imm.clone()
         );
 
         // Register state transition
@@ -80,18 +82,35 @@ impl FrameworkEval for Eval {
             cols.clk.clone() + E::F::one()
         );
 
-        // Range check imm limbs: - RC_8_8_4(imm_1, imm_2, imm_0)
+        // Range check imm limbs using range_check_16
+        // imm_0 is 4 bits, imm_1 is 8 bits, imm_2 is 8 bits
+        // For the rd value: limb_0 = imm_0 << 12, limb_1 = imm_1 + imm_2 << 8
+        // We need to range check the computed limbs
+        let rd_limb_0 = cols.imm_0.clone() * pow2::<E>(12);
+        let rd_limb_1 = cols.imm_1.clone() + cols.imm_2.clone() * pow2::<E>(8);
+
+        // - RC_16(rd_limb_0) - range check lower 16-bit limb
         add_to_relation!(
             eval,
-            self.relations.range_check_8_8_4,
+            self.relations.range_check_16,
             -cols.enabler.clone(),
-            cols.imm_1,
-            cols.imm_2,
-            cols.imm_0
+            rd_limb_0.clone()
+        );
+        // - RC_16(rd_limb_1) - range check upper 16-bit limb
+        add_to_relation!(
+            eval,
+            self.relations.range_check_16,
+            -cols.enabler.clone(),
+            rd_limb_1.clone()
         );
 
         // Write to rd
-        // - enabler * Memory(REG_AS, rd_idx, rd_prev_clk, rd_prev[0..3])
+        // LUI writes imm << 12 to rd
+        // In 2x16-bit limbs:
+        // - limb_0 (bits 0-15) = imm_0 << 12 (imm_0 is 4 bits, shifted to bits 12-15)
+        // - limb_1 (bits 16-31) = imm_1 + imm_2 << 8
+
+        // - enabler * Memory(REG_AS, rd_idx, rd_prev_clk, rd_prev[0..1])
         add_to_relation!(
             eval,
             self.relations.memory_access,
@@ -100,11 +119,9 @@ impl FrameworkEval for Eval {
             cols.rd_addr,
             cols.rd_clk_prev,
             cols.rd_prev_0,
-            cols.rd_prev_1,
-            cols.rd_prev_2,
-            cols.rd_prev_3
+            cols.rd_prev_1
         );
-        // + enabler * Memory(REG_AS, rd_idx, clk, 0, imm_0 * 2^4, imm_1, imm_2)
+        // + enabler * Memory(REG_AS, rd_idx, clk, rd_limb_0, rd_limb_1)
         add_to_relation!(
             eval,
             self.relations.memory_access,
@@ -112,10 +129,8 @@ impl FrameworkEval for Eval {
             reg_as.clone(),
             cols.rd_addr,
             cols.clk,
-            E::F::zero(),
-            cols.imm_0.clone() * pow2::<E>(4),
-            cols.imm_1,
-            cols.imm_2
+            rd_limb_0,
+            rd_limb_1
         );
         // - RC_20(clk - rd_prev_clk)
         add_to_relation!(

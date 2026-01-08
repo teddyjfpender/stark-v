@@ -75,19 +75,22 @@ pub fn gen_interaction_trace(
     // LogUp entries (same order as AIR)
     // =====================================================================
 
-    // 1. program_access: -enabler * (pc, expected_opcode_id, rs1_addr, rs2_addr, imm_felt)
+    // 1. program_access: -enabler * (pc, inst_value_0, inst_value_1)
+    // Pack instruction data into 2x16-bit:
+    // value_0 = opcode_id + 256 * rs1_addr + 8192 * rs2_addr
+    // value_1 = imm_felt
+    let pow2_8 = PackedM31::broadcast(BaseField::from_u32_unchecked(256));
+    let pow2_13 = PackedM31::broadcast(BaseField::from_u32_unchecked(8192));
+    let inst_value_0: Vec<PackedM31> = (0..simd_size)
+        .map(|i| expected_opcode_id[i] + pow2_8 * cols.rs1_addr[i] + pow2_13 * cols.rs2_addr[i])
+        .collect();
+    let inst_value_1: Vec<PackedM31> = cols.imm_felt.iter().copied().collect();
     let program_denom = combine!(
         relations.program_access,
-        [
-            cols.pc,
-            &expected_opcode_id,
-            cols.rs1_addr,
-            cols.rs2_addr,
-            cols.imm_felt
-        ]
+        [cols.pc, &inst_value_0, &inst_value_1]
     );
 
-    // 2. memory_access: -enabler * (0, rs1_addr, rs1_clk_prev, rs1_prev_0..3)
+    // 2. memory_access: -enabler * (0, rs1_addr, rs1_clk_prev, rs1_prev_0..1)
     let rs1_read_denom = combine!(
         relations.memory_access,
         [
@@ -95,9 +98,7 @@ pub fn gen_interaction_trace(
             cols.rs1_addr,
             cols.rs1_clk_prev,
             cols.rs1_prev_0,
-            cols.rs1_prev_1,
-            cols.rs1_prev_2,
-            cols.rs1_prev_3
+            cols.rs1_prev_1
         ]
     );
 
@@ -109,7 +110,7 @@ pub fn gen_interaction_trace(
         logup_gen
     );
 
-    // 3. memory_access: +enabler * (0, rs1_addr, clk, rs1_next_0..3)
+    // 3. memory_access: +enabler * (0, rs1_addr, clk, rs1_next_0..1)
     let rs1_write_denom = combine!(
         relations.memory_access,
         [
@@ -117,9 +118,7 @@ pub fn gen_interaction_trace(
             cols.rs1_addr,
             cols.clk,
             cols.rs1_next_0,
-            cols.rs1_next_1,
-            cols.rs1_next_2,
-            cols.rs1_next_3
+            cols.rs1_next_1
         ]
     );
 
@@ -134,7 +133,7 @@ pub fn gen_interaction_trace(
         logup_gen
     );
 
-    // 5. memory_access: -enabler * (0, rs2_addr, rs2_clk_prev, rs2_prev_0..3)
+    // 5. memory_access: -enabler * (0, rs2_addr, rs2_clk_prev, rs2_prev_0..1)
     let rs2_read_denom = combine!(
         relations.memory_access,
         [
@@ -142,13 +141,11 @@ pub fn gen_interaction_trace(
             cols.rs2_addr,
             cols.rs2_clk_prev,
             cols.rs2_prev_0,
-            cols.rs2_prev_1,
-            cols.rs2_prev_2,
-            cols.rs2_prev_3
+            cols.rs2_prev_1
         ]
     );
 
-    // 6. memory_access: +enabler * (0, rs2_addr, clk, rs2_next_0..3)
+    // 6. memory_access: +enabler * (0, rs2_addr, clk, rs2_next_0..1)
     let rs2_write_denom = combine!(
         relations.memory_access,
         [
@@ -156,9 +153,7 @@ pub fn gen_interaction_trace(
             cols.rs2_addr,
             cols.clk,
             cols.rs2_next_0,
-            cols.rs2_next_1,
-            cols.rs2_next_2,
-            cols.rs2_next_3
+            cols.rs2_next_1
         ]
     );
 

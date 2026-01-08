@@ -18,23 +18,33 @@ pub const DEFAULT_MAX_CLOCK_DIFF: u32 = (1 << 20) - 1;
 runner_macros::define_trace_tables! {
     // ==========================================================================
     // 1. Base ALU Reg (add/sub/xor/or/and) - airs.md Section 1
+    // For bitwise ops, 16-bit limbs are decomposed into 8-bit bytes for lookups
     // ==========================================================================
     base_alu_reg: {
         clk, pc, rd, rs1, rs2,
+        // Byte decomposition for bitwise lookups (limb = lo + 256*hi)
+        rs1_next_0_lo, rs1_next_0_hi, rs1_next_1_lo, rs1_next_1_hi,
+        rs2_next_0_lo, rs2_next_0_hi, rs2_next_1_lo, rs2_next_1_hi,
+        rd_next_0_lo, rd_next_0_hi, rd_next_1_lo, rd_next_1_hi,
         opcode_add_flag, opcode_sub_flag, opcode_xor_flag, opcode_or_flag, opcode_and_flag
     },
 
     // ==========================================================================
     // 2. Base ALU Imm (addi/xori/ori/andi) - airs.md Section 2
+    // For bitwise ops, 16-bit limbs are decomposed into 8-bit bytes for lookups
     // ==========================================================================
     base_alu_imm: {
         clk, pc, rd, rs1,
         imm_0, imm_1, imm_msb,
+        // Byte decomposition for bitwise lookups (limb = lo + 256*hi)
+        rs1_next_0_lo, rs1_next_0_hi, rs1_next_1_lo, rs1_next_1_hi,
+        rd_next_0_lo, rd_next_0_hi, rd_next_1_lo, rd_next_1_hi,
         opcode_add_flag, opcode_xor_flag, opcode_or_flag, opcode_and_flag
     },
 
     // ==========================================================================
     // 3. Shifts Reg (sll/srl/sra) - airs.md Section 3
+    // 2x16-bit limbs: only 2 carries needed at 16-bit boundaries
     // ==========================================================================
     shifts_reg: {
         clk, pc, rd, rs1, rs2,
@@ -44,11 +54,12 @@ runner_macros::define_trace_tables! {
         bit_shift_marker_0, bit_shift_marker_1, bit_shift_marker_2, bit_shift_marker_3,
         bit_shift_marker_4, bit_shift_marker_5, bit_shift_marker_6, bit_shift_marker_7,
         limb_shift_marker_0, limb_shift_marker_1, limb_shift_marker_2, limb_shift_marker_3,
-        bit_shift_carry_0, bit_shift_carry_1, bit_shift_carry_2, bit_shift_carry_3
+        limb_carry_0, limb_carry_1
     },
 
     // ==========================================================================
     // 4. Shifts Imm (slli/srli/srai) - airs.md Section 4
+    // 2x16-bit limbs: only 2 carries needed at 16-bit boundaries
     // ==========================================================================
     shifts_imm: {
         clk, pc, rd, rs1,
@@ -58,50 +69,54 @@ runner_macros::define_trace_tables! {
         bit_shift_marker_0, bit_shift_marker_1, bit_shift_marker_2, bit_shift_marker_3,
         bit_shift_marker_4, bit_shift_marker_5, bit_shift_marker_6, bit_shift_marker_7,
         limb_shift_marker_0, limb_shift_marker_1, limb_shift_marker_2, limb_shift_marker_3,
-        bit_shift_carry_0, bit_shift_carry_1, bit_shift_carry_2, bit_shift_carry_3
+        limb_carry_0, limb_carry_1
     },
 
     // ==========================================================================
     // 5. Less Than Reg (slt/sltu) - airs.md Section 5
+    // 2x16-bit limbs: only 2 diff markers needed
     // ==========================================================================
     lt_reg: {
         clk, pc, rd, rs1, rs2,
         cmp_result, rs1_msl_felt, rs2_msl_felt,
         opcode_slt_flag, opcode_sltu_flag,
-        diff_marker_0, diff_marker_1, diff_marker_2, diff_marker_3,
+        diff_marker_0, diff_marker_1,
         diff_val
     },
 
     // ==========================================================================
     // 6. Less Than Imm (slti/sltiu) - airs.md Section 6
+    // 2x16-bit limbs: only 2 diff markers needed
     // ==========================================================================
     lt_imm: {
         clk, pc, rd, rs1,
         cmp_result, rs1_msl_felt,
         imm_0, imm_1, imm_msb,
         opcode_slti_flag, opcode_sltiu_flag,
-        diff_marker_0, diff_marker_1, diff_marker_2, diff_marker_3,
+        diff_marker_0, diff_marker_1,
         diff_val
     },
 
     // ==========================================================================
     // 7. Branch Equal (beq/bne) - airs.md Section 7
+    // 2x16-bit limbs: only 2 diff_inv markers needed
     // ==========================================================================
     branch_eq: {
         clk, pc, rs1, rs2,
         imm_felt, cmp_result,
-        diff_inv_marker_0, diff_inv_marker_1, diff_inv_marker_2, diff_inv_marker_3,
+        diff_inv_marker_0, diff_inv_marker_1,
         opcode_beq_flag, opcode_bne_flag
     },
 
     // ==========================================================================
     // 8. Branch Less Than (blt/bltu/bge/bgeu) - airs.md Section 8
+    // 2x16-bit limbs: only 2 diff markers needed
     // ==========================================================================
     branch_lt: {
         clk, pc, rs1, rs2,
         rs1_msl_felt, rs2_msl_felt,
         imm_felt, cmp_result, cmp_lt,
-        diff_marker_0, diff_marker_1, diff_marker_2, diff_marker_3,
+        diff_marker_0, diff_marker_1,
         diff_val, branch_target,
         opcode_blt_flag, opcode_bltu_flag, opcode_bge_flag, opcode_bgeu_flag
     },
@@ -187,18 +202,18 @@ runner_macros::define_trace_tables! {
     },
 
     // ==========================================================================
-    // 17. Program commitment table
+    // 17. Program commitment table (2x16-bit limbs)
     // ==========================================================================
     program: {
-        addr, value_0, value_1, value_2, value_3, multiplicity, root
+        addr, value_0, value_1, multiplicity, root
     },
 
     // ==========================================================================
-    // 18. Memory commitment table (initial/final)
+    // 18. Memory commitment table (initial/final) - 2x16-bit limbs
     // ==========================================================================
     memory: {
         addr, clk,
-        value_0, value_1, value_2, value_3,
+        value_0, value_1,
         multiplicity, root
     },
 
@@ -406,6 +421,7 @@ impl AccessTable {
 
     /// Consumes the table and returns columns in canonical order.
     /// Order matches the ClockUpdateColumns layout in the prover.
+    /// Values are decomposed into 2x16-bit limbs (little-endian).
     pub fn into_columns(self) -> Vec<AlignedVec<u32>> {
         let len = self.len();
         let mut enabler = AlignedVec::with_capacity(len);
@@ -413,27 +429,16 @@ impl AccessTable {
             enabler.push(1);
         }
 
+        // Decompose values into 2x16-bit limbs (little-endian)
         let mut value_0 = AlignedVec::with_capacity(len);
         let mut value_1 = AlignedVec::with_capacity(len);
-        let mut value_2 = AlignedVec::with_capacity(len);
-        let mut value_3 = AlignedVec::with_capacity(len);
         for val in self.value.iter() {
             let val = *val;
-            value_0.push(val & 0xFF);
-            value_1.push((val >> 8) & 0xFF);
-            value_2.push((val >> 16) & 0xFF);
-            value_3.push((val >> 24) & 0xFF);
+            value_0.push(val & 0xFFFF);
+            value_1.push((val >> 16) & 0xFFFF);
         }
 
-        vec![
-            enabler,
-            self.addr,
-            self.clk_prev,
-            value_0,
-            value_1,
-            value_2,
-            value_3,
-        ]
+        vec![enabler, self.addr, self.clk_prev, value_0, value_1]
     }
 
     /// Convert table to trace columns, padding to power of 2.
@@ -938,7 +943,8 @@ mod tests {
         };
 
         // Push with opcode flags: add=1, sub=0, xor=0, or=0, and=0
-        table.push(1, 0x1000, rd, rs1, rs2, 1, 0, 0, 0, 0);
+        // (clk, pc, rd, rs1, rs2, 12 byte columns, 5 flags)
+        table.push(1, 0x1000, rd, rs1, rs2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0);
 
         assert_eq!(table.len(), 1);
         assert_eq!(table.clk[0], 1);
@@ -979,11 +985,11 @@ mod tests {
         let rs1 = Access::default();
         let rs2 = Access::default();
 
-        // base_alu_reg with add flag
-        tracer.base_alu_reg.push(0, 0, rd, rs1, rs2, 1, 0, 0, 0, 0);
-        tracer.base_alu_reg.push(1, 4, rd, rs1, rs2, 1, 0, 0, 0, 0);
+        // base_alu_reg with add flag (includes 12 byte columns + 5 flags)
+        tracer.base_alu_reg.push(0, 0, rd, rs1, rs2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0);
+        tracer.base_alu_reg.push(1, 4, rd, rs1, rs2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0);
         // base_alu_reg with sub flag
-        tracer.base_alu_reg.push(2, 8, rd, rs1, rs2, 0, 1, 0, 0, 0);
+        tracer.base_alu_reg.push(2, 8, rd, rs1, rs2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0);
 
         assert_eq!(tracer.total_traces(), 3);
     }
@@ -997,7 +1003,8 @@ mod tests {
         let rs1 = Access::default();
         let rs2 = Access::default();
 
-        trace_op!(base_alu_reg: tracer, 0x1000, rd, rs1, rs2, 1, 0, 0, 0, 0);
+        // trace_op! auto-adds clk: pc, rd, rs1, rs2, 12 byte columns, 5 flags
+        trace_op!(base_alu_reg: tracer, 0x1000, rd, rs1, rs2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0);
 
         assert_eq!(tracer.base_alu_reg.len(), 1);
         assert_eq!(tracer.base_alu_reg.clk[0], 1);
@@ -1005,55 +1012,59 @@ mod tests {
     }
 
     // Test prover column generation for new family tables
+    // With 2x16-bit limbs, Access has 6 columns: addr, prev_0, prev_1, clk_prev, next_0, next_1
     mod prover_column_tests {
         use super::prover_columns::*;
 
         #[test]
         fn test_base_alu_reg_columns_size() {
-            // base_alu_reg: clk, pc, rd (10), rs1 (10), rs2 (10),
-            // + 5 opcode flags = 37 total (no enabler - has flags)
+            // base_alu_reg: clk (1), pc (1), rd (6), rs1 (6), rs2 (6),
+            // + 12 byte decomposition columns (4 per register: rs1, rs2, rd)
+            // + 5 opcode flags = 37 total
             assert_eq!(BaseAluRegColumns::<()>::SIZE, 37);
         }
 
         #[test]
         fn test_base_alu_imm_columns_size() {
-            // base_alu_imm: clk, pc, rd (10), rs1 (10),
-            // + imm_0, imm_1, imm_msb (3) + 4 opcode flags = 29 total (no enabler - has flags)
+            // base_alu_imm: clk (1), pc (1), rd (6), rs1 (6),
+            // + imm_0, imm_1, imm_msb (3)
+            // + 8 byte decomposition columns (4 per register: rs1, rd)
+            // + 4 opcode flags = 29 total
             assert_eq!(BaseAluImmColumns::<()>::SIZE, 29);
         }
 
         #[test]
         fn test_lui_columns_size() {
-            // LUI: enabler (1), clk, pc, rd (10), imm_0, imm_1, imm_2 = 16 total
-            assert_eq!(LuiColumns::<()>::SIZE, 16);
+            // LUI: enabler (1), clk (1), pc (1), rd (6), imm_0, imm_1, imm_2 (3) = 12 total
+            assert_eq!(LuiColumns::<()>::SIZE, 12);
         }
 
         #[test]
         fn test_load_store_columns_size() {
-            // load_store: clk (1), pc (1), dst (10), rs1 (10), src (10),
+            // load_store: clk (1), pc (1), dst (6), rs1 (6), src (6),
             // + r2_idx, imm_felt, src_msb, shift_amount (4)
             // + src_addr_selector, dst_addr_selector (2)
-            // + marker_0..3 (4) + 8 opcode flags = 50 total (no enabler - has flags)
-            assert_eq!(LoadStoreColumns::<()>::SIZE, 50);
+            // + marker_0..3 (4) + 8 opcode flags = 38 total (no enabler - has flags)
+            assert_eq!(LoadStoreColumns::<()>::SIZE, 38);
         }
 
         #[test]
         fn test_branch_eq_columns_size() {
-            // branch_eq: clk (1), pc (1), rs1 (10), rs2 (10),
-            // + imm_felt (1), cmp_result (1) + diff_inv_marker_0..3 (4) + 2 opcode flags = 30 total (no enabler - has flags)
-            assert_eq!(BranchEqColumns::<()>::SIZE, 30);
+            // branch_eq: clk (1), pc (1), rs1 (6), rs2 (6),
+            // + imm_felt (1), cmp_result (1) + diff_inv_marker_0..1 (2) + 2 opcode flags = 20 total
+            assert_eq!(BranchEqColumns::<()>::SIZE, 20);
         }
 
         #[test]
         fn test_jal_columns_size() {
-            // JAL: enabler (1), clk, pc, rd (10), imm_felt = 14 total
-            assert_eq!(JalColumns::<()>::SIZE, 14);
+            // JAL: enabler (1), clk (1), pc (1), rd (6), imm_felt (1) = 10 total
+            assert_eq!(JalColumns::<()>::SIZE, 10);
         }
 
         #[test]
         fn test_mul_columns_size() {
-            // MUL: enabler (1), clk, pc, rd (10), rs1 (10), rs2 (10) = 33 total
-            assert_eq!(MulColumns::<()>::SIZE, 33);
+            // MUL: enabler (1), clk (1), pc (1), rd (6), rs1 (6), rs2 (6) = 21 total
+            assert_eq!(MulColumns::<()>::SIZE, 21);
         }
     }
 
@@ -1087,9 +1098,9 @@ mod tests {
                 next: 7,
             };
 
-            // Push two rows
-            table.push(1, 0x1000, rd, rs1, rs2, 1, 0, 0, 0, 0);
-            table.push(2, 0x1004, rd, rs1, rs2, 0, 1, 0, 0, 0);
+            // Push two rows (clk, pc, rd, rs1, rs2, 12 byte columns, 5 flags)
+            table.push(1, 0x1000, rd, rs1, rs2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0);
+            table.push(2, 0x1004, rd, rs1, rs2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0);
 
             table.to_table().to_string();
         }
@@ -1132,8 +1143,9 @@ mod tests {
             let rs1 = Access::default();
             let rs2 = Access::default();
 
-            tracer.base_alu_reg.push(0, 0, rd, rs1, rs2, 1, 0, 0, 0, 0);
-            tracer.base_alu_reg.push(1, 4, rd, rs1, rs2, 1, 0, 0, 0, 0);
+            // clk, pc, rd, rs1, rs2, byte columns (12), flags (5)
+            tracer.base_alu_reg.push(0, 0, rd, rs1, rs2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0);
+            tracer.base_alu_reg.push(1, 4, rd, rs1, rs2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0);
 
             // This should not panic
             tracer.print_tables(Some(10), Some(10));
@@ -1156,7 +1168,7 @@ mod tests {
             let rs1 = Access::default();
             let rs2 = Access::default();
 
-            tracer.base_alu_reg.push(0, 0, rd, rs1, rs2, 1, 0, 0, 0, 0);
+            tracer.base_alu_reg.push(0, 0, rd, rs1, rs2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0);
             tracer.lui.push(1, 4, rd, 0, 0, 0);
             tracer.jal.push(2, 8, rd, 100);
 

@@ -47,29 +47,25 @@ pub mod air {
             let addr = cols.addr.clone();
             let value_0 = cols.value_0.clone();
             let value_1 = cols.value_1.clone();
-            let value_2 = cols.value_2.clone();
-            let value_3 = cols.value_3.clone();
             let multiplicity = cols.multiplicity.clone();
             let root = cols.root.clone();
 
             let leaf_depth = E::F::from(M31::from(MAX_TREE_HEIGHT - 1));
             let one = E::F::one();
-            let two = one.clone() + one.clone();
-            let three = two.clone() + one.clone();
 
             eval.add_constraint(enabler.clone() * (one.clone() - enabler.clone()));
 
+            // program_access: 3 elements (addr, value_0, value_1) - 2x16-bit packed
             add_to_relation!(
                 eval,
                 self.relations.program_access,
                 multiplicity.clone(),
                 addr,
                 value_0,
-                value_1,
-                value_2,
-                value_3
+                value_1
             );
 
+            // merkle: 2 lookups for 2x16-bit values
             let index_base = addr;
             add_to_relation!(
                 eval,
@@ -84,28 +80,10 @@ pub mod air {
             add_to_relation!(
                 eval,
                 self.relations.merkle,
-                -enabler.clone(),
-                index_base.clone() + one.clone(),
-                leaf_depth.clone(),
-                value_1,
-                root.clone()
-            );
-            add_to_relation!(
-                eval,
-                self.relations.merkle,
-                -enabler.clone(),
-                index_base.clone() + two.clone(),
-                leaf_depth.clone(),
-                value_2,
-                root.clone()
-            );
-            add_to_relation!(
-                eval,
-                self.relations.merkle,
                 -enabler,
-                index_base + three,
+                index_base + one,
                 leaf_depth,
-                value_3,
+                value_1,
                 root
             );
             eval.finalize_logup_in_pairs();
@@ -140,37 +118,25 @@ pub mod witness {
         // Constants
         let leaf_depth = PackedM31::broadcast(M31::from(MAX_TREE_HEIGHT - 1));
         let one = PackedM31::broadcast(M31::one());
-        let two = one + one;
-        let three = two + one;
 
         // Compute derived columns
         let leaf_depth_col = vec![leaf_depth; simd_size];
         let index_base: Vec<PackedM31> = cols.addr.to_vec();
         let index_base_plus_one: Vec<PackedM31> =
             (0..simd_size).map(|i| index_base[i] + one).collect();
-        let index_base_plus_two: Vec<PackedM31> =
-            (0..simd_size).map(|i| index_base[i] + two).collect();
-        let index_base_plus_three: Vec<PackedM31> =
-            (0..simd_size).map(|i| index_base[i] + three).collect();
 
         // =====================================================================
         // LogUp entries (same order as AIR)
         // =====================================================================
 
-        // 1. program_access: + multiplicity * (addr, value_0, value_1, value_2, value_3)
+        // 1. program_access: + multiplicity * (addr, value_0, value_1) - 2x16-bit packed
         let pos_mult: Vec<PackedQM31> = (0..simd_size)
             .map(|i| PackedQM31::from(cols.multiplicity[i]))
             .collect();
 
         let program_denom = combine!(
             relations.program_access,
-            [
-                cols.addr,
-                cols.value_0,
-                cols.value_1,
-                cols.value_2,
-                cols.value_3
-            ]
+            [cols.addr, cols.value_0, cols.value_1]
         );
 
         // 2. merkle: -enabler * (index_base, leaf_depth, value_0, root)
@@ -202,37 +168,7 @@ pub mod witness {
             ]
         );
 
-        // 4. merkle: -enabler * (index_base + 2, leaf_depth, value_2, root)
-        let merkle_2_denom = combine!(
-            relations.merkle,
-            [
-                &index_base_plus_two,
-                &leaf_depth_col,
-                cols.value_2,
-                cols.root
-            ]
-        );
-
-        write_pair!(
-            &neg_enabler,
-            &merkle_1_denom,
-            &neg_enabler,
-            &merkle_2_denom,
-            interaction_trace
-        );
-
-        // 5. merkle: -enabler * (index_base + 3, leaf_depth, value_3, root)
-        let merkle_3_denom = combine!(
-            relations.merkle,
-            [
-                &index_base_plus_three,
-                &leaf_depth_col,
-                cols.value_3,
-                cols.root
-            ]
-        );
-
-        write_col!(&neg_enabler, &merkle_3_denom, interaction_trace);
+        write_col!(&neg_enabler, &merkle_1_denom, interaction_trace);
 
         interaction_trace.finalize_last()
     }

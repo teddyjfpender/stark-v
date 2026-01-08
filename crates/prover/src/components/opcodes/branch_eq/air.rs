@@ -42,22 +42,10 @@ impl FrameworkEval for Eval {
         let diff_inv_markers = [
             cols.diff_inv_marker_0.clone(),
             cols.diff_inv_marker_1.clone(),
-            cols.diff_inv_marker_2.clone(),
-            cols.diff_inv_marker_3.clone(),
         ];
 
-        let rs1 = [
-            cols.rs1_next_0.clone(),
-            cols.rs1_next_1.clone(),
-            cols.rs1_next_2.clone(),
-            cols.rs1_next_3.clone(),
-        ];
-        let rs2 = [
-            cols.rs2_next_0.clone(),
-            cols.rs2_next_1.clone(),
-            cols.rs2_next_2.clone(),
-            cols.rs2_next_3.clone(),
-        ];
+        let rs1 = [cols.rs1_next_0.clone(), cols.rs1_next_1.clone()];
+        let rs2 = [cols.rs2_next_0.clone(), cols.rs2_next_1.clone()];
 
         let diff_inv_sum = diff_inv_markers
             .iter()
@@ -97,20 +85,24 @@ impl FrameworkEval for Eval {
         // LogUp Relations (Section 7.3 from airs.md)
         // =====================================================================
 
-        // Program access (B-type): - enabler * Program(pc, expected_opcode_id, rs1_idx, rs2_idx, imm_felt)
+        // Program access (B-type): - enabler * Program(pc, inst_value_0, inst_value_1)
+        // Pack: inst_value_0 = opcode_id + 256 * rs1_addr + 8192 * rs2_addr, inst_value_1 = imm_felt
+        let pow2_8 = E::F::from(BaseField::from_u32_unchecked(256));
+        let pow2_13 = E::F::from(BaseField::from_u32_unchecked(8192));
+        let inst_value_0 = expected_opcode_id.clone()
+            + pow2_8 * cols.rs1_addr.clone()
+            + pow2_13 * cols.rs2_addr.clone();
         add_to_relation!(
             eval,
             self.relations.program_access,
             -enabler.clone(),
             cols.pc,
-            expected_opcode_id.clone(),
-            cols.rs1_addr,
-            cols.rs2_addr,
+            inst_value_0,
             cols.imm_felt
         );
 
         // Read from rs1
-        // - enabler * Memory(REG_AS, rs1_idx, rs1_prev_clk, rs1[0..3])
+        // - enabler * Memory(REG_AS, rs1_idx, rs1_prev_clk, rs1[0..1])
         add_to_relation!(
             eval,
             self.relations.memory_access,
@@ -119,11 +111,9 @@ impl FrameworkEval for Eval {
             cols.rs1_addr,
             cols.rs1_clk_prev,
             cols.rs1_prev_0,
-            cols.rs1_prev_1,
-            cols.rs1_prev_2,
-            cols.rs1_prev_3
+            cols.rs1_prev_1
         );
-        // + enabler * Memory(REG_AS, rs1_idx, clk, rs1[0..3])
+        // + enabler * Memory(REG_AS, rs1_idx, clk, rs1[0..1])
         add_to_relation!(
             eval,
             self.relations.memory_access,
@@ -132,9 +122,7 @@ impl FrameworkEval for Eval {
             cols.rs1_addr,
             cols.clk,
             cols.rs1_next_0,
-            cols.rs1_next_1,
-            cols.rs1_next_2,
-            cols.rs1_next_3
+            cols.rs1_next_1
         );
         // - RC_20(clk - rs1_prev_clk)
         add_to_relation!(
@@ -145,7 +133,7 @@ impl FrameworkEval for Eval {
         );
 
         // Read from rs2
-        // - enabler * Memory(REG_AS, rs2_idx, rs2_prev_clk, rs2[0..3])
+        // - enabler * Memory(REG_AS, rs2_idx, rs2_prev_clk, rs2[0..1])
         add_to_relation!(
             eval,
             self.relations.memory_access,
@@ -154,11 +142,9 @@ impl FrameworkEval for Eval {
             cols.rs2_addr,
             cols.rs2_clk_prev,
             cols.rs2_prev_0,
-            cols.rs2_prev_1,
-            cols.rs2_prev_2,
-            cols.rs2_prev_3
+            cols.rs2_prev_1
         );
-        // + enabler * Memory(REG_AS, rs2_idx, clk, rs2[0..3])
+        // + enabler * Memory(REG_AS, rs2_idx, clk, rs2[0..1])
         add_to_relation!(
             eval,
             self.relations.memory_access,
@@ -167,9 +153,7 @@ impl FrameworkEval for Eval {
             cols.rs2_addr,
             cols.clk,
             cols.rs2_next_0,
-            cols.rs2_next_1,
-            cols.rs2_next_2,
-            cols.rs2_next_3
+            cols.rs2_next_1
         );
         // - RC_20(clk - rs2_prev_clk)
         add_to_relation!(

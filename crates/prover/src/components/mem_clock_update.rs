@@ -19,6 +19,7 @@ use runner::trace::DEFAULT_MAX_CLOCK_DIFF;
 pub mod columns {
     use stwo_constraint_framework::EvalAtRow;
 
+    /// 2x16-bit limb representation
     #[derive(Debug, Clone)]
     pub struct MemClockUpdateColumns<T> {
         pub enabler: T,
@@ -26,12 +27,10 @@ pub mod columns {
         pub clk_prev: T,
         pub value_0: T,
         pub value_1: T,
-        pub value_2: T,
-        pub value_3: T,
     }
 
     impl<T> MemClockUpdateColumns<T> {
-        pub const SIZE: usize = 7;
+        pub const SIZE: usize = 5;
 
         pub fn from_eval<E: EvalAtRow<F = T>>(eval: &mut E) -> Self {
             Self {
@@ -40,8 +39,6 @@ pub mod columns {
                 clk_prev: eval.next_trace_mask(),
                 value_0: eval.next_trace_mask(),
                 value_1: eval.next_trace_mask(),
-                value_2: eval.next_trace_mask(),
-                value_3: eval.next_trace_mask(),
             }
         }
     }
@@ -75,14 +72,13 @@ pub mod air {
             let clk_prev = cols.clk_prev.clone();
             let value_0 = cols.value_0.clone();
             let value_1 = cols.value_1.clone();
-            let value_2 = cols.value_2.clone();
-            let value_3 = cols.value_3.clone();
 
             let one = E::F::one();
             let diff = E::F::from(M31::from(DEFAULT_MAX_CLOCK_DIFF));
 
             eval.add_constraint(enabler.clone() * (one - enabler.clone()));
 
+            // memory_access: 5 elements (addr_space, addr, clk, limb_0, limb_1)
             let rw_as = E::F::one();
             add_to_relation!(
                 eval,
@@ -92,9 +88,7 @@ pub mod air {
                 addr.clone(),
                 clk_prev.clone(),
                 value_0.clone(),
-                value_1.clone(),
-                value_2.clone(),
-                value_3.clone()
+                value_1.clone()
             );
             add_to_relation!(
                 eval,
@@ -104,9 +98,7 @@ pub mod air {
                 addr,
                 clk_prev + diff,
                 value_0,
-                value_1,
-                value_2,
-                value_3
+                value_1
             );
             eval.finalize_logup_in_pairs();
             eval
@@ -129,14 +121,12 @@ pub mod witness {
             return (vec![], QM31::zero());
         }
 
-        // Column order matches MemClockUpdateColumns.
+        // Column order matches MemClockUpdateColumns (5 columns for 2x16-bit).
         let enabler = &trace[0].data;
         let addr = &trace[1].data;
         let clk_prev = &trace[2].data;
         let value_0 = &trace[3].data;
         let value_1 = &trace[4].data;
-        let value_2 = &trace[5].data;
-        let value_3 = &trace[6].data;
 
         let diff = PackedM31::broadcast(M31::from(DEFAULT_MAX_CLOCK_DIFF));
 
@@ -156,23 +146,14 @@ pub mod witness {
             .map(|i| PackedQM31::from(enabler[i]))
             .collect();
 
+        // memory_access: 5 elements (addr_space, addr, clk, limb_0, limb_1)
         let prev_denom = combine!(
             relations.memory_access,
-            [
-                &rw_as_col, addr, clk_prev, value_0, value_1, value_2, value_3
-            ]
+            [&rw_as_col, addr, clk_prev, value_0, value_1]
         );
         let next_denom = combine!(
             relations.memory_access,
-            [
-                &rw_as_col,
-                addr,
-                &clk_prev_plus_diff,
-                value_0,
-                value_1,
-                value_2,
-                value_3
-            ]
+            [&rw_as_col, addr, &clk_prev_plus_diff, value_0, value_1]
         );
 
         write_pair!(

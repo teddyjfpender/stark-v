@@ -53,31 +53,13 @@ impl FrameworkEval for Eval {
         let ge = cols.opcode_bge_flag.clone() + cols.opcode_bgeu_flag.clone();
         let signed = cols.opcode_blt_flag.clone() + cols.opcode_bge_flag.clone();
 
-        let diff_markers = [
-            cols.diff_marker_0.clone(),
-            cols.diff_marker_1.clone(),
-            cols.diff_marker_2.clone(),
-            cols.diff_marker_3.clone(),
-        ];
-        let prefix_sum_final = diff_markers[0].clone()
-            + diff_markers[1].clone()
-            + diff_markers[2].clone()
-            + diff_markers[3].clone();
+        let diff_markers = [cols.diff_marker_0.clone(), cols.diff_marker_1.clone()];
+        let prefix_sum_final = diff_markers[0].clone() + diff_markers[1].clone();
 
-        let rs1 = [
-            cols.rs1_next_0.clone(),
-            cols.rs1_next_1.clone(),
-            cols.rs1_next_2.clone(),
-            cols.rs1_next_3.clone(),
-        ];
-        let rs2 = [
-            cols.rs2_next_0.clone(),
-            cols.rs2_next_1.clone(),
-            cols.rs2_next_2.clone(),
-            cols.rs2_next_3.clone(),
-        ];
+        let rs1 = [cols.rs1_next_0.clone(), cols.rs1_next_1.clone()];
+        let rs2 = [cols.rs2_next_0.clone(), cols.rs2_next_1.clone()];
 
-        let two_pow_8 = pow2::<E>(8);
+        let two_pow_16 = pow2::<E>(16);
         let two = E::F::one() + E::F::one();
         let four = two.clone() + two.clone();
 
@@ -115,17 +97,18 @@ impl FrameworkEval for Eval {
                         + four * (E::F::one() - cols.cmp_result.clone()))),
         );
 
-        // msl felt must match actual msl
-        let rs1_msl_gap = rs1[3].clone() - cols.rs1_msl_felt.clone();
-        eval.add_constraint(rs1_msl_gap.clone() * (two_pow_8.clone() - rs1_msl_gap));
+        // msl felt must match actual msl (for 16-bit limbs)
+        let rs1_msl_gap = rs1[1].clone() - cols.rs1_msl_felt.clone();
+        eval.add_constraint(rs1_msl_gap.clone() * (two_pow_16.clone() - rs1_msl_gap));
 
-        let rs2_msl_gap = rs2[3].clone() - cols.rs2_msl_felt.clone();
-        eval.add_constraint(rs2_msl_gap.clone() * (two_pow_8.clone() - rs2_msl_gap));
+        let rs2_msl_gap = rs2[1].clone() - cols.rs2_msl_felt.clone();
+        eval.add_constraint(rs2_msl_gap.clone() * (two_pow_16.clone() - rs2_msl_gap));
 
-        // comparison logic
+        // comparison logic (2 limbs: index 1 is MSL)
         let mut prefix_sum = E::F::zero();
         for (i, marker) in diff_markers.iter().enumerate().rev() {
-            let limb_diff = if i == 3 {
+            let limb_diff = if i == 1 {
+                // MSL uses msl_felt for sign handling
                 cols.rs2_msl_felt.clone() - cols.rs1_msl_felt.clone()
             } else {
                 rs2[i].clone() - rs1[i].clone()
@@ -153,16 +136,20 @@ impl FrameworkEval for Eval {
         // LogUp Relations (Section 8.3 from airs.md)
         // =====================================================================
 
-        // Program access (B-type): - enabler * Program(pc, expected_opcode_id, rs1_idx, rs2_idx, imm_felt)
+        // Program access (B-type): - enabler * Program(pc, inst_value_0, inst_value_1)
+        // inst_value_0 = expected_opcode_id + 2^8 * rs1_addr + 2^13 * rs2_addr
+        // inst_value_1 = imm_felt
+        let inst_value_0 = expected_opcode_id.clone()
+            + pow2::<E>(8) * cols.rs1_addr.clone()
+            + pow2::<E>(13) * cols.rs2_addr.clone();
+        let inst_value_1 = cols.imm_felt.clone();
         add_to_relation!(
             eval,
             self.relations.program_access,
             -enabler.clone(),
             cols.pc,
-            expected_opcode_id.clone(),
-            cols.rs1_addr,
-            cols.rs2_addr,
-            cols.imm_felt
+            inst_value_0,
+            inst_value_1
         );
 
         // Register state transition (conditional branch)
@@ -184,7 +171,7 @@ impl FrameworkEval for Eval {
         );
 
         // Read from rs1
-        // - enabler * Memory(REG_AS, rs1_idx, rs1_prev_clk, rs1[0..3])
+        // - enabler * Memory(REG_AS, rs1_idx, rs1_prev_clk, rs1[0..1])
         add_to_relation!(
             eval,
             self.relations.memory_access,
@@ -193,11 +180,9 @@ impl FrameworkEval for Eval {
             cols.rs1_addr,
             cols.rs1_clk_prev,
             cols.rs1_prev_0,
-            cols.rs1_prev_1,
-            cols.rs1_prev_2,
-            cols.rs1_prev_3
+            cols.rs1_prev_1
         );
-        // + enabler * Memory(REG_AS, rs1_idx, clk, rs1[0..3])
+        // + enabler * Memory(REG_AS, rs1_idx, clk, rs1[0..1])
         add_to_relation!(
             eval,
             self.relations.memory_access,
@@ -206,9 +191,7 @@ impl FrameworkEval for Eval {
             cols.rs1_addr,
             cols.clk,
             cols.rs1_next_0,
-            cols.rs1_next_1,
-            cols.rs1_next_2,
-            cols.rs1_next_3
+            cols.rs1_next_1
         );
         // - RC_20(clk - rs1_prev_clk)
         add_to_relation!(
@@ -219,7 +202,7 @@ impl FrameworkEval for Eval {
         );
 
         // Read from rs2
-        // - enabler * Memory(REG_AS, rs2_idx, rs2_prev_clk, rs2[0..3])
+        // - enabler * Memory(REG_AS, rs2_idx, rs2_prev_clk, rs2[0..1])
         add_to_relation!(
             eval,
             self.relations.memory_access,
@@ -228,11 +211,9 @@ impl FrameworkEval for Eval {
             cols.rs2_addr,
             cols.rs2_clk_prev,
             cols.rs2_prev_0,
-            cols.rs2_prev_1,
-            cols.rs2_prev_2,
-            cols.rs2_prev_3
+            cols.rs2_prev_1
         );
-        // + enabler * Memory(REG_AS, rs2_idx, clk, rs2[0..3])
+        // + enabler * Memory(REG_AS, rs2_idx, clk, rs2[0..1])
         add_to_relation!(
             eval,
             self.relations.memory_access,
@@ -241,9 +222,7 @@ impl FrameworkEval for Eval {
             cols.rs2_addr,
             cols.clk,
             cols.rs2_next_0,
-            cols.rs2_next_1,
-            cols.rs2_next_2,
-            cols.rs2_next_3
+            cols.rs2_next_1
         );
         // - RC_20(clk - rs2_prev_clk)
         add_to_relation!(
@@ -253,14 +232,20 @@ impl FrameworkEval for Eval {
             cols.clk.clone() - cols.rs2_clk_prev.clone()
         );
 
-        // Range check msl felts with sign consideration
-        // - RC_8_8(rs1_msl_felt + signed * 2^(8-1), rs2_msl_felt + signed * 2^(8-1))
+        // Range check msl felts with sign consideration (16-bit limbs)
+        // - RC_16(rs1_msl_felt + signed * 2^(16-1))
         add_to_relation!(
             eval,
-            self.relations.range_check_8_8,
+            self.relations.range_check_16,
             -enabler.clone(),
-            cols.rs1_msl_felt.clone() + signed.clone() * pow2::<E>(7),
-            cols.rs2_msl_felt.clone() + signed.clone() * pow2::<E>(7)
+            cols.rs1_msl_felt.clone() + signed.clone() * pow2::<E>(15)
+        );
+        // - RC_16(rs2_msl_felt + signed * 2^(16-1))
+        add_to_relation!(
+            eval,
+            self.relations.range_check_16,
+            -enabler.clone(),
+            cols.rs2_msl_felt.clone() + signed.clone() * pow2::<E>(15)
         );
 
         // diff_val is > 0 (when prefix_sum = 1)

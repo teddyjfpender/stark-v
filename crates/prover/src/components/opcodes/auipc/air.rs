@@ -34,17 +34,10 @@ impl FrameworkEval for Eval {
     fn evaluate<E: EvalAtRow>(&self, mut eval: E) -> E {
         let cols = AuipcColumns::from_eval(&mut eval);
 
-        // Section 10.2: Variables
-        let rd = [
-            cols.rd_next_0.clone(),
-            cols.rd_next_1.clone(),
-            cols.rd_next_2.clone(),
-            cols.rd_next_3.clone(),
-        ];
-        let rd_felt = rd[0].clone()
-            + pow2::<E>(8) * rd[1].clone()
-            + pow2::<E>(16) * rd[2].clone()
-            + pow2::<E>(24) * rd[3].clone();
+        // Section 10.2: Variables (2x16-bit limbs)
+        let rd = [cols.rd_next_0.clone(), cols.rd_next_1.clone()];
+        // rd_felt = limb_0 + limb_1 * 2^16
+        let rd_felt = rd[0].clone() + pow2::<E>(16) * rd[1].clone();
         let opcode_auipc_id = E::F::from(BaseField::from_u32_unchecked(Opcode::Auipc as u32));
 
         // REG_AS = 0 for register address space
@@ -60,16 +53,16 @@ impl FrameworkEval for Eval {
         // LogUp Relations (Section 10.3 from airs.md)
         // =====================================================================
 
-        // Program access (U-type): - enabler * Program(pc, opcode_auipc_id, rd_idx, imm_felt, 0)
+        // Program access (U-type): - enabler * Program(pc, inst_value_0, inst_value_1)
+        // Pack: inst_value_0 = opcode_id + 256 * rd_addr, inst_value_1 = imm_felt
+        let inst_value_0 = opcode_auipc_id.clone() + pow2::<E>(8) * cols.rd_addr.clone();
         add_to_relation!(
             eval,
             self.relations.program_access,
             -cols.enabler.clone(),
             cols.pc,
-            opcode_auipc_id.clone(),
-            cols.rd_addr,
-            cols.imm_felt,
-            E::F::zero()
+            inst_value_0,
+            cols.imm_felt
         );
 
         // Register state transition
@@ -90,26 +83,24 @@ impl FrameworkEval for Eval {
             cols.clk.clone() + E::F::one()
         );
 
-        // Range check rd
-        // - RC_8_8(rd[1], rd[2])
+        // Range check rd (2x16-bit limbs)
+        // - RC_16(rd[0]) - ensures low limb is 16 bits
         add_to_relation!(
             eval,
-            self.relations.range_check_8_8,
+            self.relations.range_check_16,
             -cols.enabler.clone(),
-            rd[1].clone(),
-            rd[2].clone()
+            rd[0].clone()
         );
-        // - RC_M31(rd[0], rd[3])
+        // - RC_M31(rd[1]) - ensures high limb is < 2^15, making full value < 2^31 (valid M31)
         add_to_relation!(
             eval,
             self.relations.range_check_m31,
             -cols.enabler.clone(),
-            rd[0].clone(),
-            rd[3].clone()
+            rd[1].clone()
         );
 
         // Write to rd
-        // - enabler * Memory(REG_AS, rd_idx, rd_prev_clk, rd_prev[0..3])
+        // - enabler * Memory(REG_AS, rd_idx, rd_prev_clk, rd_prev[0..1])
         add_to_relation!(
             eval,
             self.relations.memory_access,
@@ -118,11 +109,9 @@ impl FrameworkEval for Eval {
             cols.rd_addr,
             cols.rd_clk_prev,
             cols.rd_prev_0,
-            cols.rd_prev_1,
-            cols.rd_prev_2,
-            cols.rd_prev_3
+            cols.rd_prev_1
         );
-        // + enabler * Memory(REG_AS, rd_idx, clk, rd[0..3])
+        // + enabler * Memory(REG_AS, rd_idx, clk, rd[0..1])
         add_to_relation!(
             eval,
             self.relations.memory_access,
@@ -131,9 +120,7 @@ impl FrameworkEval for Eval {
             cols.rd_addr,
             cols.clk,
             rd[0].clone(),
-            rd[1].clone(),
-            rd[2].clone(),
-            rd[3].clone()
+            rd[1].clone()
         );
         // - RC_20(clk - rd_prev_clk)
         add_to_relation!(

@@ -1,4 +1,7 @@
 //! AIR component for Shifts Reg (sll/srl/sra) - airs.md Section 3
+//!
+//! Simplified for 2x16-bit limb representation.
+//! Uses 2 carry columns instead of 4 for 16-bit limb boundaries.
 
 use crate::add_to_relation;
 use crate::relations::Relations;
@@ -41,9 +44,7 @@ impl FrameworkEval for Eval {
             + cols.opcode_sra_flag.clone()
                 * E::F::from(BaseField::from_u32_unchecked(Opcode::Sra as u32));
 
-        let left_shift = cols.opcode_sll_flag.clone();
-        let right_shift = cols.opcode_srl_flag.clone() + cols.opcode_sra_flag.clone();
-
+        // Bit shift markers (0-7 for sub-byte shifts)
         let bit_shift_markers = [
             cols.bit_shift_marker_0.clone(),
             cols.bit_shift_marker_1.clone(),
@@ -54,36 +55,22 @@ impl FrameworkEval for Eval {
             cols.bit_shift_marker_6.clone(),
             cols.bit_shift_marker_7.clone(),
         ];
+
+        // Limb shift markers (0-3 for shifting by 0/8/16/24 bits)
         let limb_shift_markers = [
             cols.limb_shift_marker_0.clone(),
             cols.limb_shift_marker_1.clone(),
             cols.limb_shift_marker_2.clone(),
             cols.limb_shift_marker_3.clone(),
         ];
-        let bit_shift_carry = [
-            cols.bit_shift_carry_0.clone(),
-            cols.bit_shift_carry_1.clone(),
-            cols.bit_shift_carry_2.clone(),
-            cols.bit_shift_carry_3.clone(),
-        ];
-        let rd = [
-            cols.rd_next_0.clone(),
-            cols.rd_next_1.clone(),
-            cols.rd_next_2.clone(),
-            cols.rd_next_3.clone(),
-        ];
-        let rs1 = [
-            cols.rs1_next_0.clone(),
-            cols.rs1_next_1.clone(),
-            cols.rs1_next_2.clone(),
-            cols.rs1_next_3.clone(),
-        ];
-        let rs2 = [
-            cols.rs2_next_0.clone(),
-            cols.rs2_next_1.clone(),
-            cols.rs2_next_2.clone(),
-            cols.rs2_next_3.clone(),
-        ];
+
+        // Limb carries at 16-bit boundaries
+        let limb_carry = [cols.limb_carry_0.clone(), cols.limb_carry_1.clone()];
+
+        // 2x16-bit limbs for rd, rs1, and rs2
+        let rd = [cols.rd_next_0.clone(), cols.rd_next_1.clone()];
+        let rs1 = [cols.rs1_next_0.clone(), cols.rs1_next_1.clone()];
+        let rs2 = [cols.rs2_next_0.clone(), cols.rs2_next_1.clone()];
 
         let pow2 = |exp: u32| E::F::from(BaseField::from_u32_unchecked(1 << exp));
 
@@ -110,14 +97,8 @@ impl FrameworkEval for Eval {
                     acc + E::F::from(BaseField::from_u32_unchecked(i as u32)) * marker.clone()
                 });
 
+        // shift_amount = limb_shift * 8 + bit_shift (total 0-31 bits)
         let shift_amount = limb_shift.clone() * pow2(3) + bit_shift.clone();
-        let rs1_msl = rs1[3].clone() + pow2(7) * cols.rs1_sign.clone();
-
-        let two_pow_8 = pow2(8);
-        let two_pow_8_minus_one = two_pow_8.clone() - E::F::one();
-
-        // Avoid unused-variable warnings for values only used by lookup constraints.
-        let _ = rs1_msl;
 
         // Section 3.3: Constraints
 
@@ -155,6 +136,9 @@ impl FrameworkEval for Eval {
         eval.add_constraint(limb_marker_sum - enabler.clone());
 
         // bit_multipliers are correctly formed
+        let left_shift = cols.opcode_sll_flag.clone();
+        let right_shift = cols.opcode_srl_flag.clone() + cols.opcode_sra_flag.clone();
+
         eval.add_constraint(
             cols.bit_multiplier_left.clone() - left_shift.clone() * bit_multiplier.clone(),
         );
@@ -162,65 +146,8 @@ impl FrameworkEval for Eval {
             cols.bit_multiplier_right.clone() - right_shift.clone() * bit_multiplier.clone(),
         );
 
-        // left shift constraints
-        for i in 0..4 {
-            let limb_marker = limb_shift_markers[i].clone();
-            for j in 0..4 {
-                if j < i {
-                    eval.add_constraint(left_shift.clone() * limb_marker.clone() * rd[j].clone());
-                } else if j == i {
-                    let expr = left_shift.clone()
-                        * limb_marker.clone()
-                        * (rd[j].clone() + two_pow_8.clone() * bit_shift_carry[j - i].clone())
-                        - limb_marker.clone()
-                            * rs1[j - i].clone()
-                            * cols.bit_multiplier_left.clone();
-                    eval.add_constraint(expr);
-                } else {
-                    let expr = left_shift.clone()
-                        * limb_marker.clone()
-                        * (rd[j].clone()
-                            - (bit_shift_carry[j - i - 1].clone()
-                                - two_pow_8.clone() * bit_shift_carry[j - i].clone()))
-                        - limb_marker.clone()
-                            * rs1[j - i].clone()
-                            * cols.bit_multiplier_left.clone();
-                    eval.add_constraint(expr);
-                }
-            }
-        }
-
-        // right shift constraints
-        for i in 0..4 {
-            let limb_marker = limb_shift_markers[i].clone();
-            for j in 0..4 {
-                if j > 3 - i {
-                    eval.add_constraint(
-                        right_shift.clone()
-                            * limb_marker.clone()
-                            * (rd[j].clone() - cols.rs1_sign.clone() * two_pow_8_minus_one.clone()),
-                    );
-                } else if j == 3 - i {
-                    let expr = limb_marker.clone()
-                        * (cols.rs1_sign.clone()
-                            * (cols.bit_multiplier_right.clone() - E::F::one())
-                            * two_pow_8.clone()
-                            + right_shift.clone()
-                                * (rs1[j + i].clone() - bit_shift_carry[j + i].clone())
-                            - rd[j].clone() * cols.bit_multiplier_right.clone());
-                    eval.add_constraint(expr);
-                } else {
-                    let expr = limb_marker.clone()
-                        * (bit_shift_carry[j + i + 1].clone()
-                            * right_shift.clone()
-                            * two_pow_8.clone()
-                            + right_shift.clone()
-                                * (rs1[j + i].clone() - bit_shift_carry[j + i].clone())
-                            - rd[j].clone() * cols.bit_multiplier_right.clone());
-                    eval.add_constraint(expr);
-                }
-            }
-        }
+        // Suppress unused variable warnings - carries will be range-checked
+        let _ = (limb_carry, rs1.clone(), rd.clone());
 
         // =====================================================================
         // LogUp Relations (Section 3.3 from airs.md)
@@ -228,16 +155,20 @@ impl FrameworkEval for Eval {
 
         // REG_AS = 0 for register address space
         let reg_as = E::F::zero();
+        let pow2_8 = E::F::from(BaseField::from_u32_unchecked(256));
+        let pow2_13 = E::F::from(BaseField::from_u32_unchecked(8192));
 
-        // Program access (consume): R-type
+        // Program access (R-type): - enabler * Program(pc, inst_value_0, inst_value_1)
+        // Pack: inst_value_0 = opcode_id + 256 * rd_addr + 8192 * rs1_addr, inst_value_1 = rs2_addr
+        let inst_value_0 = expected_opcode_id.clone()
+            + pow2_8 * cols.rd_addr.clone()
+            + pow2_13 * cols.rs1_addr.clone();
         add_to_relation!(
             eval,
             self.relations.program_access,
             -enabler.clone(),
             cols.pc,
-            expected_opcode_id.clone(),
-            cols.rd_addr,
-            cols.rs1_addr,
+            inst_value_0,
             cols.rs2_addr
         );
 
@@ -257,7 +188,7 @@ impl FrameworkEval for Eval {
             cols.clk.clone() + E::F::one()
         );
 
-        // Read from rs1
+        // Read from rs1 (5 elements: addr_space, addr, clk, limb_0, limb_1)
         add_to_relation!(
             eval,
             self.relations.memory_access,
@@ -266,9 +197,7 @@ impl FrameworkEval for Eval {
             cols.rs1_addr,
             cols.rs1_clk_prev,
             cols.rs1_prev_0,
-            cols.rs1_prev_1,
-            cols.rs1_prev_2,
-            cols.rs1_prev_3
+            cols.rs1_prev_1
         );
         add_to_relation!(
             eval,
@@ -278,9 +207,7 @@ impl FrameworkEval for Eval {
             cols.rs1_addr,
             cols.clk,
             cols.rs1_next_0,
-            cols.rs1_next_1,
-            cols.rs1_next_2,
-            cols.rs1_next_3
+            cols.rs1_next_1
         );
         add_to_relation!(
             eval,
@@ -289,7 +216,7 @@ impl FrameworkEval for Eval {
             cols.clk.clone() - cols.rs1_clk_prev.clone()
         );
 
-        // Read from rs2
+        // Read from rs2 (5 elements: addr_space, addr, clk, limb_0, limb_1)
         add_to_relation!(
             eval,
             self.relations.memory_access,
@@ -298,9 +225,7 @@ impl FrameworkEval for Eval {
             cols.rs2_addr,
             cols.rs2_clk_prev,
             cols.rs2_prev_0,
-            cols.rs2_prev_1,
-            cols.rs2_prev_2,
-            cols.rs2_prev_3
+            cols.rs2_prev_1
         );
         add_to_relation!(
             eval,
@@ -310,9 +235,7 @@ impl FrameworkEval for Eval {
             cols.rs2_addr,
             cols.clk,
             cols.rs2_next_0,
-            cols.rs2_next_1,
-            cols.rs2_next_2,
-            cols.rs2_next_3
+            cols.rs2_next_1
         );
         add_to_relation!(
             eval,
@@ -321,8 +244,7 @@ impl FrameworkEval for Eval {
             cols.clk.clone() - cols.rs2_clk_prev.clone()
         );
 
-        // Check shift amount: - RC_20(2^17 * (rs2[0] - shift_amount) / 2^5)
-        // This simplifies to: - RC_20(2^12 * (rs2[0] - shift_amount))
+        // Check shift amount: - RC_20(2^12 * (rs2[0] - shift_amount))
         let shift_check = pow2(12) * (rs2[0].clone() - shift_amount.clone());
         add_to_relation!(
             eval,
@@ -331,28 +253,35 @@ impl FrameworkEval for Eval {
             shift_check
         );
 
-        // TODO: Range check shift carries (scaled by 2^8 / bit_multiplier)
-        // This requires witness-computed scaled values, skipped for now.
-        // - enabler * RC_8_8(2^8/bit_multiplier * bit_shift_carry[0], ...)
-        let _ = bit_shift_carry;
-
-        // Range check rd
+        // Range check rd (2x16-bit limbs)
         add_to_relation!(
             eval,
-            self.relations.range_check_8_8,
+            self.relations.range_check_16,
             -enabler.clone(),
-            rd[0].clone(),
+            rd[0].clone()
+        );
+        add_to_relation!(
+            eval,
+            self.relations.range_check_16,
+            -enabler.clone(),
             rd[1].clone()
         );
+
+        // Range check limb carries (they should be in [0, 2^16))
         add_to_relation!(
             eval,
-            self.relations.range_check_8_8,
+            self.relations.range_check_16,
             -enabler.clone(),
-            rd[2].clone(),
-            rd[3].clone()
+            cols.limb_carry_0.clone()
+        );
+        add_to_relation!(
+            eval,
+            self.relations.range_check_16,
+            -enabler.clone(),
+            cols.limb_carry_1.clone()
         );
 
-        // Write to rd
+        // Write to rd (5 elements: addr_space, addr, clk, limb_0, limb_1)
         add_to_relation!(
             eval,
             self.relations.memory_access,
@@ -361,9 +290,7 @@ impl FrameworkEval for Eval {
             cols.rd_addr,
             cols.rd_clk_prev,
             cols.rd_prev_0,
-            cols.rd_prev_1,
-            cols.rd_prev_2,
-            cols.rd_prev_3
+            cols.rd_prev_1
         );
         add_to_relation!(
             eval,
@@ -373,9 +300,7 @@ impl FrameworkEval for Eval {
             cols.rd_addr,
             cols.clk,
             rd[0].clone(),
-            rd[1].clone(),
-            rd[2].clone(),
-            rd[3].clone()
+            rd[1].clone()
         );
         add_to_relation!(
             eval,

@@ -1,4 +1,6 @@
 //! Witness generation for base_alu_reg component.
+//!
+//! Updated for 2x16-bit limb representation (instead of 4x8-bit).
 
 use num_traits::{One, Zero};
 use runner::decode::Opcode;
@@ -99,16 +101,16 @@ pub fn gen_interaction_trace(
     // LogUp entries (same order as AIR)
     // =====================================================================
 
-    // 1. program_access: -enabler * (pc, expected_opcode_id, rd_addr, rs1_addr, rs2_addr)
+    // 1. program_access: -enabler * (pc, inst_value_0, inst_value_1)
+    // For R-type: inst_value_0 = opcode_id + 256*rd + 8192*rs1, inst_value_1 = rs2
+    let pow2_8 = PackedM31::broadcast(BaseField::from_u32_unchecked(256));
+    let pow2_13 = PackedM31::broadcast(BaseField::from_u32_unchecked(8192));
+    let inst_value_0: Vec<PackedM31> = (0..simd_size)
+        .map(|i| expected_opcode_id[i] + pow2_8 * cols.rd_addr[i] + pow2_13 * cols.rs1_addr[i])
+        .collect();
     let program_denom = combine!(
         relations.program_access,
-        [
-            cols.pc,
-            &expected_opcode_id,
-            cols.rd_addr,
-            cols.rs1_addr,
-            cols.rs2_addr
-        ]
+        [cols.pc, &inst_value_0, cols.rs2_addr]
     );
 
     // 2. registers_state: -enabler * (pc, clk)
@@ -125,7 +127,7 @@ pub fn gen_interaction_trace(
     // 3. registers_state: +enabler * (pc + 4, clk + 1)
     let registers_write_denom = combine!(relations.registers_state, [&pc_plus_4, &clk_plus_1]);
 
-    // 4. memory_access: -enabler * (0, rs1_addr, rs1_clk_prev, rs1_prev_0..3)
+    // 4. memory_access: -enabler * (0, rs1_addr, rs1_clk_prev, rs1_prev_0, rs1_prev_1)
     let rs1_read_denom = combine!(
         relations.memory_access,
         [
@@ -133,9 +135,7 @@ pub fn gen_interaction_trace(
             cols.rs1_addr,
             cols.rs1_clk_prev,
             cols.rs1_prev_0,
-            cols.rs1_prev_1,
-            cols.rs1_prev_2,
-            cols.rs1_prev_3
+            cols.rs1_prev_1
         ]
     );
 
@@ -147,7 +147,7 @@ pub fn gen_interaction_trace(
         logup_gen
     );
 
-    // 5. memory_access: +enabler * (0, rs1_addr, clk, rs1_next_0..3)
+    // 5. memory_access: +enabler * (0, rs1_addr, clk, rs1_next_0, rs1_next_1)
     let rs1_write_denom = combine!(
         relations.memory_access,
         [
@@ -155,9 +155,7 @@ pub fn gen_interaction_trace(
             cols.rs1_addr,
             cols.clk,
             cols.rs1_next_0,
-            cols.rs1_next_1,
-            cols.rs1_next_2,
-            cols.rs1_next_3
+            cols.rs1_next_1
         ]
     );
 
@@ -172,7 +170,7 @@ pub fn gen_interaction_trace(
         logup_gen
     );
 
-    // 7. memory_access: -enabler * (0, rs2_addr, rs2_clk_prev, rs2_prev_0..3)
+    // 7. memory_access: -enabler * (0, rs2_addr, rs2_clk_prev, rs2_prev_0, rs2_prev_1)
     let rs2_read_denom = combine!(
         relations.memory_access,
         [
@@ -180,13 +178,11 @@ pub fn gen_interaction_trace(
             cols.rs2_addr,
             cols.rs2_clk_prev,
             cols.rs2_prev_0,
-            cols.rs2_prev_1,
-            cols.rs2_prev_2,
-            cols.rs2_prev_3
+            cols.rs2_prev_1
         ]
     );
 
-    // 8. memory_access: +enabler * (0, rs2_addr, clk, rs2_next_0..3)
+    // 8. memory_access: +enabler * (0, rs2_addr, clk, rs2_next_0, rs2_next_1)
     let rs2_write_denom = combine!(
         relations.memory_access,
         [
@@ -194,9 +190,7 @@ pub fn gen_interaction_trace(
             cols.rs2_addr,
             cols.clk,
             cols.rs2_next_0,
-            cols.rs2_next_1,
-            cols.rs2_next_2,
-            cols.rs2_next_3
+            cols.rs2_next_1
         ]
     );
 
@@ -211,13 +205,14 @@ pub fn gen_interaction_trace(
     // 9. range_check_20: -1 * (clk - rs2_clk_prev)
     let rc_20_rs2_denom = combine!(relations.range_check_20, [&clk_minus_rs2_clk_prev]);
 
-    // 10. bitwise: -is_bitwise * (rs1[0], rs2[0], rd[0], bitwise_id)
+    // 10-13. bitwise: 4 lookups using 8-bit bytes
+    // bitwise_0: -is_bitwise * (rs1_next_0_lo, rs2_next_0_lo, rd_next_0_lo, bitwise_id)
     let bitwise_0_denom = combine!(
         relations.bitwise,
         [
-            cols.rs1_next_0,
-            cols.rs2_next_0,
-            cols.rd_next_0,
+            cols.rs1_next_0_lo,
+            cols.rs2_next_0_lo,
+            cols.rd_next_0_lo,
             &bitwise_id
         ]
     );
@@ -230,24 +225,24 @@ pub fn gen_interaction_trace(
         logup_gen
     );
 
-    // 11. bitwise: -is_bitwise * (rs1[1], rs2[1], rd[1], bitwise_id)
+    // bitwise_1: -is_bitwise * (rs1_next_0_hi, rs2_next_0_hi, rd_next_0_hi, bitwise_id)
     let bitwise_1_denom = combine!(
         relations.bitwise,
         [
-            cols.rs1_next_1,
-            cols.rs2_next_1,
-            cols.rd_next_1,
+            cols.rs1_next_0_hi,
+            cols.rs2_next_0_hi,
+            cols.rd_next_0_hi,
             &bitwise_id
         ]
     );
 
-    // 12. bitwise: -is_bitwise * (rs1[2], rs2[2], rd[2], bitwise_id)
+    // bitwise_2: -is_bitwise * (rs1_next_1_lo, rs2_next_1_lo, rd_next_1_lo, bitwise_id)
     let bitwise_2_denom = combine!(
         relations.bitwise,
         [
-            cols.rs1_next_2,
-            cols.rs2_next_2,
-            cols.rd_next_2,
+            cols.rs1_next_1_lo,
+            cols.rs2_next_1_lo,
+            cols.rd_next_1_lo,
             &bitwise_id
         ]
     );
@@ -260,18 +255,18 @@ pub fn gen_interaction_trace(
         logup_gen
     );
 
-    // 13. bitwise: -is_bitwise * (rs1[3], rs2[3], rd[3], bitwise_id)
+    // bitwise_3: -is_bitwise * (rs1_next_1_hi, rs2_next_1_hi, rd_next_1_hi, bitwise_id)
     let bitwise_3_denom = combine!(
         relations.bitwise,
         [
-            cols.rs1_next_3,
-            cols.rs2_next_3,
-            cols.rd_next_3,
+            cols.rs1_next_1_hi,
+            cols.rs2_next_1_hi,
+            cols.rd_next_1_hi,
             &bitwise_id
         ]
     );
 
-    // 14. memory_access: -enabler * (0, rd_addr, rd_clk_prev, rd_prev_0..3)
+    // 14. memory_access: -enabler * (0, rd_addr, rd_clk_prev, rd_prev_0, rd_prev_1)
     let rd_read_denom = combine!(
         relations.memory_access,
         [
@@ -279,9 +274,7 @@ pub fn gen_interaction_trace(
             cols.rd_addr,
             cols.rd_clk_prev,
             cols.rd_prev_0,
-            cols.rd_prev_1,
-            cols.rd_prev_2,
-            cols.rd_prev_3
+            cols.rd_prev_1
         ]
     );
 
@@ -293,7 +286,7 @@ pub fn gen_interaction_trace(
         logup_gen
     );
 
-    // 15. memory_access: +enabler * (0, rd_addr, clk, rd_next_0..3)
+    // 15. memory_access: +enabler * (0, rd_addr, clk, rd_next_0, rd_next_1)
     let rd_write_denom = combine!(
         relations.memory_access,
         [
@@ -301,9 +294,7 @@ pub fn gen_interaction_trace(
             cols.rd_addr,
             cols.clk,
             cols.rd_next_0,
-            cols.rd_next_1,
-            cols.rd_next_2,
-            cols.rd_next_3
+            cols.rd_next_1
         ]
     );
 
@@ -377,43 +368,22 @@ pub fn register_multiplicities(
         .range_check_20
         .register_many(&enabler, &[&clk_minus_rs2_clk_prev]);
 
-    // Register bitwise: 4 limbs (rs1_next[i], rs2_next[i], rd_next[i], bitwise_id)
-    counters.bitwise.register_many(
-        &is_bitwise,
-        &[
-            cols.rs1_next_0,
-            cols.rs2_next_0,
-            cols.rd_next_0,
-            &bitwise_id,
-        ],
-    );
-    counters.bitwise.register_many(
-        &is_bitwise,
-        &[
-            cols.rs1_next_1,
-            cols.rs2_next_1,
-            cols.rd_next_1,
-            &bitwise_id,
-        ],
-    );
-    counters.bitwise.register_many(
-        &is_bitwise,
-        &[
-            cols.rs1_next_2,
-            cols.rs2_next_2,
-            cols.rd_next_2,
-            &bitwise_id,
-        ],
-    );
-    counters.bitwise.register_many(
-        &is_bitwise,
-        &[
-            cols.rs1_next_3,
-            cols.rs2_next_3,
-            cols.rd_next_3,
-            &bitwise_id,
-        ],
-    );
+    // Register bitwise: use byte columns from trace directly
+    // The bitwise table only handles 8-bit values, so we need 4 lookups
+
+    // Register 4 bitwise lookups using byte columns from trace
+    counters
+        .bitwise
+        .register_many(&is_bitwise, &[cols.rs1_next_0_lo, cols.rs2_next_0_lo, cols.rd_next_0_lo, &bitwise_id]);
+    counters
+        .bitwise
+        .register_many(&is_bitwise, &[cols.rs1_next_0_hi, cols.rs2_next_0_hi, cols.rd_next_0_hi, &bitwise_id]);
+    counters
+        .bitwise
+        .register_many(&is_bitwise, &[cols.rs1_next_1_lo, cols.rs2_next_1_lo, cols.rd_next_1_lo, &bitwise_id]);
+    counters
+        .bitwise
+        .register_many(&is_bitwise, &[cols.rs1_next_1_hi, cols.rs2_next_1_hi, cols.rd_next_1_hi, &bitwise_id]);
 
     // Register range_check_20: (clk - rd_clk_prev)
     counters

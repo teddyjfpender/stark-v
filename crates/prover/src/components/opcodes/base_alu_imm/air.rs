@@ -1,4 +1,6 @@
 //! AIR component for Base ALU Imm (addi/xori/ori/andi) - airs.md Section 2
+//!
+//! Updated for 2x16-bit limb representation (instead of 4x8-bit).
 
 use crate::add_to_relation;
 use crate::relations::Relations;
@@ -46,44 +48,59 @@ impl FrameworkEval for Eval {
 
         let pow2 = |exp: u32| E::F::from(BaseField::from_u32_unchecked(1 << exp));
 
+        // Immediate encoding: imm_0 is 8 bits, imm_1 is 3 bits, imm_msb is 1 bit (sign)
         let imm =
             cols.imm_0.clone() + pow2(8) * cols.imm_1.clone() + pow2(11) * cols.imm_msb.clone();
-        let sext_imm_0 = cols.imm_0.clone();
-        let sext_imm_1 = cols.imm_1.clone()
-            + E::F::from(BaseField::from_u32_unchecked(1 << 3))
-                * E::F::from(BaseField::from_u32_unchecked((1 << 5) - 1))
-                * cols.imm_msb.clone();
-        let sext_imm_2 =
-            E::F::from(BaseField::from_u32_unchecked((1 << 8) - 1)) * cols.imm_msb.clone();
-        let sext_imm_3 = sext_imm_2.clone();
 
-        let rs1 = [
-            cols.rs1_next_0.clone(),
-            cols.rs1_next_1.clone(),
-            cols.rs1_next_2.clone(),
-            cols.rs1_next_3.clone(),
+        // Sign-extend to 32 bits (2x16-bit limbs)
+        // sext_imm_0: lower 16 bits = imm_0 + imm_1 << 8 + (imm_msb ? fill high 5 bits of imm_1 position)
+        // For I-type, sign bit extends from bit 11 upwards
+        // limb_0 = imm_0 + (imm_1 << 8) + (imm_msb ? 0xF800 : 0) = imm[7:0] + (imm[10:8] + sign_fill[15:11]) << 8
+        let sext_imm_0 = cols.imm_0.clone()
+            + pow2(8) * cols.imm_1.clone()
+            + pow2(11) * E::F::from(BaseField::from_u32_unchecked((1 << 5) - 1)) * cols.imm_msb.clone();
+        // limb_1 = sign-extended high 16 bits = 0xFFFF if negative, 0 otherwise
+        let sext_imm_1 =
+            E::F::from(BaseField::from_u32_unchecked((1 << 16) - 1)) * cols.imm_msb.clone();
+
+        // 2x16-bit limbs for rs1 and rd
+        let rs1 = [cols.rs1_next_0.clone(), cols.rs1_next_1.clone()];
+        let rd = [cols.rd_next_0.clone(), cols.rd_next_1.clone()];
+        let sext_imm = [sext_imm_0.clone(), sext_imm_1.clone()];
+
+        // Byte decomposition for bitwise lookups (from trace columns)
+        let rs1_bytes = [
+            cols.rs1_next_0_lo.clone(),
+            cols.rs1_next_0_hi.clone(),
+            cols.rs1_next_1_lo.clone(),
+            cols.rs1_next_1_hi.clone(),
         ];
-        let rd = [
-            cols.rd_next_0.clone(),
-            cols.rd_next_1.clone(),
-            cols.rd_next_2.clone(),
-            cols.rd_next_3.clone(),
-        ];
-        let sext_imm = [
-            sext_imm_0.clone(),
-            sext_imm_1.clone(),
-            sext_imm_2.clone(),
-            sext_imm_3.clone(),
+        let rd_bytes = [
+            cols.rd_next_0_lo.clone(),
+            cols.rd_next_0_hi.clone(),
+            cols.rd_next_1_lo.clone(),
+            cols.rd_next_1_hi.clone(),
         ];
 
-        let inv_two_pow_8 = BaseField::from_u32_unchecked(1 << 8).inverse();
-        let mut carry_add: [E::F; 4] = std::array::from_fn(|_| E::F::zero());
-        carry_add[0] = (rs1[0].clone() + sext_imm[0].clone() - rd[0].clone()) * inv_two_pow_8;
-        for i in 1..4 {
-            carry_add[i] = (rs1[i].clone() + sext_imm[i].clone() + carry_add[i - 1].clone()
-                - rd[i].clone())
-                * inv_two_pow_8;
-        }
+        // Compute immediate bytes from imm_0, imm_1, imm_msb
+        // sext_imm_0_lo = imm_0 (8 bits)
+        // sext_imm_0_hi = imm_1 + imm_msb * 248 (imm_1 is 3 bits, sign extends to fill 8 bits)
+        // sext_imm_1_lo = imm_msb * 255
+        // sext_imm_1_hi = imm_msb * 255
+        let sext_imm_bytes = [
+            cols.imm_0.clone(),
+            cols.imm_1.clone() + E::F::from(BaseField::from_u32_unchecked(248)) * cols.imm_msb.clone(),
+            E::F::from(BaseField::from_u32_unchecked(255)) * cols.imm_msb.clone(),
+            E::F::from(BaseField::from_u32_unchecked(255)) * cols.imm_msb.clone(),
+        ];
+
+        // Carry calculation for 16-bit boundaries
+        let inv_two_pow_16 = BaseField::from_u32_unchecked(1 << 16).inverse();
+        let mut carry_add: [E::F; 2] = std::array::from_fn(|_| E::F::zero());
+        carry_add[0] = (rs1[0].clone() + sext_imm[0].clone() - rd[0].clone()) * inv_two_pow_16;
+        carry_add[1] = (rs1[1].clone() + sext_imm[1].clone() + carry_add[0].clone()
+            - rd[1].clone())
+            * inv_two_pow_16;
 
         let is_bitwise = cols.opcode_xor_flag.clone()
             + cols.opcode_or_flag.clone()
@@ -114,7 +131,7 @@ impl FrameworkEval for Eval {
         // imm_msb is boolean
         eval.add_constraint(cols.imm_msb.clone() * (E::F::one() - cols.imm_msb.clone()));
 
-        // check carries
+        // check carries (only for add operations)
         for carry in carry_add {
             eval.add_constraint(
                 cols.opcode_add_flag.clone() * carry.clone() * (E::F::one() - carry),
@@ -129,26 +146,20 @@ impl FrameworkEval for Eval {
         let reg_as = E::F::zero();
 
         // Program access (consume): read instruction from Program segment (I-type)
-        // - enabler * Program(pc, expected_opcode_id, rd_idx, rs1_idx, imm)
+        // - enabler * Program(pc, inst_value_0, inst_value_1)
+        // inst_value_0 = expected_opcode_id + pow2(8) * rd_addr + pow2(13) * rs1_addr
+        // inst_value_1 = imm
+        let inst_value_0 = expected_opcode_id
+            + pow2(8) * cols.rd_addr.clone()
+            + pow2(13) * cols.rs1_addr.clone();
+        let inst_value_1 = imm;
         add_to_relation!(
             eval,
             self.relations.program_access,
             -enabler.clone(),
             cols.pc,
-            expected_opcode_id,
-            cols.rd_addr,
-            cols.rs1_addr,
-            imm
-        );
-
-        // Range check imm
-        // - RC_8_11(imm_0, 2^8 * imm_1)
-        add_to_relation!(
-            eval,
-            self.relations.range_check_8_11,
-            -enabler.clone(),
-            cols.imm_0,
-            pow2(8) * cols.imm_1.clone()
+            inst_value_0,
+            inst_value_1
         );
 
         // Register state transition
@@ -169,8 +180,8 @@ impl FrameworkEval for Eval {
             cols.clk.clone() + E::F::one()
         );
 
-        // Read from rs1
-        // - enabler * Memory(REG_AS, rs1_idx, rs1_prev_clk, rs1[0..3])
+        // Read from rs1 (2x16-bit limbs, 5 elements total)
+        // - enabler * Memory(REG_AS, rs1_idx, rs1_prev_clk, rs1_prev_0, rs1_prev_1)
         add_to_relation!(
             eval,
             self.relations.memory_access,
@@ -179,11 +190,9 @@ impl FrameworkEval for Eval {
             cols.rs1_addr,
             cols.rs1_clk_prev,
             cols.rs1_prev_0,
-            cols.rs1_prev_1,
-            cols.rs1_prev_2,
-            cols.rs1_prev_3
+            cols.rs1_prev_1
         );
-        // + enabler * Memory(REG_AS, rs1_idx, clk, rs1[0..3])
+        // + enabler * Memory(REG_AS, rs1_idx, clk, rs1_next_0, rs1_next_1)
         add_to_relation!(
             eval,
             self.relations.memory_access,
@@ -192,9 +201,7 @@ impl FrameworkEval for Eval {
             cols.rs1_addr,
             cols.clk,
             cols.rs1_next_0,
-            cols.rs1_next_1,
-            cols.rs1_next_2,
-            cols.rs1_next_3
+            cols.rs1_next_1
         );
         // - RC_20(clk - rs1_prev_clk)
         add_to_relation!(
@@ -204,65 +211,65 @@ impl FrameworkEval for Eval {
             cols.clk.clone() - cols.rs1_clk_prev.clone()
         );
 
-        // Bitwise operations (for xor/or/and)
-        // - is_bitwise * Bitwise(rs1[i], sext_imm[i], rd[i], bitwise_id) for each limb
-        add_to_relation!(
-            eval,
-            self.relations.bitwise,
-            -is_bitwise.clone(),
-            rs1[0].clone(),
-            sext_imm[0].clone(),
-            rd[0].clone(),
-            bitwise_id.clone()
+        // Byte decomposition constraints (limb = lo + 256 * hi)
+        // Only need to verify for bitwise ops since addi doesn't use bitwise lookups
+        let pow2_8 = E::F::from(BaseField::from_u32_unchecked(256));
+        eval.add_constraint(
+            is_bitwise.clone()
+                * (rs1[0].clone()
+                    - rs1_bytes[0].clone()
+                    - pow2_8.clone() * rs1_bytes[1].clone()),
         );
-        add_to_relation!(
-            eval,
-            self.relations.bitwise,
-            -is_bitwise.clone(),
-            rs1[1].clone(),
-            sext_imm[1].clone(),
-            rd[1].clone(),
-            bitwise_id.clone()
+        eval.add_constraint(
+            is_bitwise.clone()
+                * (rs1[1].clone()
+                    - rs1_bytes[2].clone()
+                    - pow2_8.clone() * rs1_bytes[3].clone()),
         );
-        add_to_relation!(
-            eval,
-            self.relations.bitwise,
-            -is_bitwise.clone(),
-            rs1[2].clone(),
-            sext_imm[2].clone(),
-            rd[2].clone(),
-            bitwise_id.clone()
+        eval.add_constraint(
+            is_bitwise.clone()
+                * (rd[0].clone()
+                    - rd_bytes[0].clone()
+                    - pow2_8.clone() * rd_bytes[1].clone()),
         );
-        add_to_relation!(
-            eval,
-            self.relations.bitwise,
-            -is_bitwise.clone(),
-            rs1[3].clone(),
-            sext_imm[3].clone(),
-            rd[3].clone(),
-            bitwise_id.clone()
+        eval.add_constraint(
+            is_bitwise.clone()
+                * (rd[1].clone()
+                    - rd_bytes[2].clone()
+                    - pow2_8.clone() * rd_bytes[3].clone()),
         );
 
-        // Range check rd
-        // - RC_8_8(rd[0], rd[1])
+        // Bitwise operations (for xor/or/and)
+        // Use 8-bit bytes for 4 bitwise lookups (one per byte position)
+        // - is_bitwise * Bitwise(rs1_byte[i], imm_byte[i], rd_byte[i], bitwise_id)
+        for i in 0..4 {
+            add_to_relation!(
+                eval,
+                self.relations.bitwise,
+                -is_bitwise.clone(),
+                rs1_bytes[i].clone(),
+                sext_imm_bytes[i].clone(),
+                rd_bytes[i].clone(),
+                bitwise_id.clone()
+            );
+        }
+
+        // Range check rd using range_check_16 (one lookup per 16-bit limb)
         add_to_relation!(
             eval,
-            self.relations.range_check_8_8,
+            self.relations.range_check_16,
             -enabler.clone(),
-            rd[0].clone(),
+            rd[0].clone()
+        );
+        add_to_relation!(
+            eval,
+            self.relations.range_check_16,
+            -enabler.clone(),
             rd[1].clone()
         );
-        // - RC_8_8(rd[2], rd[3])
-        add_to_relation!(
-            eval,
-            self.relations.range_check_8_8,
-            -enabler.clone(),
-            rd[2].clone(),
-            rd[3].clone()
-        );
 
-        // Write to rd
-        // - enabler * Memory(REG_AS, rd_idx, rd_prev_clk, rd_prev[0..3])
+        // Write to rd (2x16-bit limbs, 5 elements total)
+        // - enabler * Memory(REG_AS, rd_idx, rd_prev_clk, rd_prev_0, rd_prev_1)
         add_to_relation!(
             eval,
             self.relations.memory_access,
@@ -271,11 +278,9 @@ impl FrameworkEval for Eval {
             cols.rd_addr,
             cols.rd_clk_prev,
             cols.rd_prev_0,
-            cols.rd_prev_1,
-            cols.rd_prev_2,
-            cols.rd_prev_3
+            cols.rd_prev_1
         );
-        // + enabler * Memory(REG_AS, rd_idx, clk, rd[0..3])
+        // + enabler * Memory(REG_AS, rd_idx, clk, rd_next_0, rd_next_1)
         add_to_relation!(
             eval,
             self.relations.memory_access,
@@ -284,9 +289,7 @@ impl FrameworkEval for Eval {
             cols.rd_addr,
             cols.clk,
             rd[0].clone(),
-            rd[1].clone(),
-            rd[2].clone(),
-            rd[3].clone()
+            rd[1].clone()
         );
         // - RC_20(clk - rd_prev_clk)
         add_to_relation!(

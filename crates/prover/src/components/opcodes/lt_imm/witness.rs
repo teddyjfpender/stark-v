@@ -1,4 +1,6 @@
 //! Witness generation for lt_imm component.
+//!
+//! Updated for 2x16-bit limb migration.
 
 use num_traits::{One, Zero};
 use runner::decode::Opcode;
@@ -36,11 +38,10 @@ pub fn gen_interaction_trace(
     // Constants
     let zero = PackedM31::zero();
     let one = PackedM31::broadcast(BaseField::one());
-    let two = PackedM31::broadcast(BaseField::from_u32_unchecked(2));
     let four = PackedM31::broadcast(BaseField::from_u32_unchecked(4));
-    let pow2_7 = PackedM31::broadcast(BaseField::from_u32_unchecked(128));
     let pow2_8 = PackedM31::broadcast(BaseField::from_u32_unchecked(256));
     let pow2_11 = PackedM31::broadcast(BaseField::from_u32_unchecked(2048));
+    let pow2_15 = PackedM31::broadcast(BaseField::from_u32_unchecked(1 << 15));
 
     let opcode_slti = PackedM31::broadcast(BaseField::from_u32_unchecked(Opcode::Slti as u32));
     let opcode_sltiu = PackedM31::broadcast(BaseField::from_u32_unchecked(Opcode::Sltiu as u32));
@@ -60,22 +61,15 @@ pub fn gen_interaction_trace(
         .map(|i| cols.imm_0[i] + pow2_8 * cols.imm_1[i] + pow2_11 * cols.imm_msb[i])
         .collect();
 
+    // prefix_sum_final for 2 limbs
     let prefix_sum_final: Vec<PackedM31> = (0..simd_size)
-        .map(|i| {
-            cols.diff_marker_0[i]
-                + cols.diff_marker_1[i]
-                + cols.diff_marker_2[i]
-                + cols.diff_marker_3[i]
-        })
+        .map(|i| cols.diff_marker_0[i] + cols.diff_marker_1[i])
         .collect();
 
-    // rs1_msl_felt + opcode_slti_flag * 2^7
+    // rs1_msl_felt + opcode_slti_flag * 2^15 (for signed comparison range adjustment)
     let rs1_msl_adjusted: Vec<PackedM31> = (0..simd_size)
-        .map(|i| cols.rs1_msl_felt[i] + cols.opcode_slti_flag[i] * pow2_7)
+        .map(|i| cols.rs1_msl_felt[i] + cols.opcode_slti_flag[i] * pow2_15)
         .collect();
-
-    // 2 * imm_1
-    let imm_1_times_2: Vec<PackedM31> = (0..simd_size).map(|i| two * cols.imm_1[i]).collect();
 
     let pc_plus_4: Vec<PackedM31> = (0..simd_size).map(|i| cols.pc[i] + four).collect();
     let clk_plus_1: Vec<PackedM31> = (0..simd_size).map(|i| cols.clk[i] + one).collect();
@@ -99,29 +93,26 @@ pub fn gen_interaction_trace(
     // LogUp entries (same order as AIR)
     // =====================================================================
 
-    // 1. program_access: -enabler * (pc, expected_opcode_id, rd_addr, rs1_addr, imm)
+    // 1. program_access: -enabler * (pc, inst_value_0, inst_value_1)
+    // Pack: value_0 = opcode_id + 256 * rd_addr + 8192 * rs1_addr, value_1 = imm
+    let pow2_8_prog = PackedM31::broadcast(BaseField::from_u32_unchecked(256));
+    let pow2_13 = PackedM31::broadcast(BaseField::from_u32_unchecked(8192));
+    let inst_value_0: Vec<PackedM31> = (0..simd_size)
+        .map(|i| expected_opcode_id[i] + pow2_8_prog * cols.rd_addr[i] + pow2_13 * cols.rs1_addr[i])
+        .collect();
     let program_denom = combine!(
         relations.program_access,
-        [
-            cols.pc,
-            &expected_opcode_id,
-            cols.rd_addr,
-            cols.rs1_addr,
-            &imm
-        ]
+        [cols.pc, &inst_value_0, &imm]
     );
 
-    // 2. range_check_8_8_4: -1 * (rs1_msl_adjusted, imm_0, 2*imm_1)
-    let rc_8_8_4_denom = combine!(
-        relations.range_check_8_8_4,
-        [&rs1_msl_adjusted, cols.imm_0, &imm_1_times_2]
-    );
+    // 2. range_check_16: -enabler * (rs1_msl_adjusted)
+    let rc_16_denom = combine!(relations.range_check_16, [&rs1_msl_adjusted]);
 
     write_pair!(
         &neg_enabler,
         &program_denom,
         &neg_enabler,
-        &rc_8_8_4_denom,
+        &rc_16_denom,
         logup_gen
     );
 
@@ -139,7 +130,7 @@ pub fn gen_interaction_trace(
         logup_gen
     );
 
-    // 5. memory_access: -enabler * (0, rs1_addr, rs1_clk_prev, rs1_prev_0..3)
+    // 5. memory_access: -enabler * (0, rs1_addr, rs1_clk_prev, rs1_prev_0, rs1_prev_1)
     let rs1_read_denom = combine!(
         relations.memory_access,
         [
@@ -147,13 +138,11 @@ pub fn gen_interaction_trace(
             cols.rs1_addr,
             cols.rs1_clk_prev,
             cols.rs1_prev_0,
-            cols.rs1_prev_1,
-            cols.rs1_prev_2,
-            cols.rs1_prev_3
+            cols.rs1_prev_1
         ]
     );
 
-    // 6. memory_access: +enabler * (0, rs1_addr, clk, rs1_next_0..3)
+    // 6. memory_access: +enabler * (0, rs1_addr, clk, rs1_next_0, rs1_next_1)
     let rs1_write_denom = combine!(
         relations.memory_access,
         [
@@ -161,9 +150,7 @@ pub fn gen_interaction_trace(
             cols.rs1_addr,
             cols.clk,
             cols.rs1_next_0,
-            cols.rs1_next_1,
-            cols.rs1_next_2,
-            cols.rs1_next_3
+            cols.rs1_next_1
         ]
     );
 
@@ -175,7 +162,7 @@ pub fn gen_interaction_trace(
         logup_gen
     );
 
-    // 7. range_check_20: -1 * (clk - rs1_clk_prev)
+    // 7. range_check_20: -enabler * (clk - rs1_clk_prev)
     let rc_20_rs1_denom = combine!(relations.range_check_20, [&clk_minus_rs1_clk_prev]);
 
     // 8. range_check_20: -prefix_sum * (diff_val - 1)
@@ -189,7 +176,7 @@ pub fn gen_interaction_trace(
         logup_gen
     );
 
-    // 9. memory_access: -enabler * (0, rd_addr, rd_clk_prev, rd_prev_0..3)
+    // 9. memory_access: -enabler * (0, rd_addr, rd_clk_prev, rd_prev_0, rd_prev_1)
     let rd_read_denom = combine!(
         relations.memory_access,
         [
@@ -197,24 +184,14 @@ pub fn gen_interaction_trace(
             cols.rd_addr,
             cols.rd_clk_prev,
             cols.rd_prev_0,
-            cols.rd_prev_1,
-            cols.rd_prev_2,
-            cols.rd_prev_3
+            cols.rd_prev_1
         ]
     );
 
-    // 10. memory_access: +enabler * (0, rd_addr, clk, cmp_result, 0, 0, 0)
+    // 10. memory_access: +enabler * (0, rd_addr, clk, cmp_result, 0)
     let rd_write_denom = combine!(
         relations.memory_access,
-        [
-            &zero_col,
-            cols.rd_addr,
-            cols.clk,
-            cols.cmp_result,
-            &zero_col,
-            &zero_col,
-            &zero_col
-        ]
+        [&zero_col, cols.rd_addr, cols.clk, cols.cmp_result, &zero_col]
     );
 
     write_pair!(
@@ -225,10 +202,10 @@ pub fn gen_interaction_trace(
         logup_gen
     );
 
-    // 11. range_check_20: -1 * (clk - rd_clk_prev)
+    // 11. range_check_20: -enabler * (clk - rd_clk_prev)
     let rc_20_rd_denom = combine!(relations.range_check_20, [&clk_minus_rd_clk_prev]);
 
-    write_col!(&neg_enabler, &rc_20_rd_denom, logup_gen);
+    crate::write_col!(&neg_enabler, &rc_20_rd_denom, logup_gen);
 
     logup_gen.finalize_last()
 }
@@ -247,8 +224,7 @@ pub fn register_multiplicities(
     let simd_size = cols.clk.len();
 
     let one = PackedM31::broadcast(BaseField::one());
-    let two = PackedM31::broadcast(BaseField::from_u32_unchecked(2));
-    let pow2_7 = PackedM31::broadcast(BaseField::from_u32_unchecked(128));
+    let pow2_15 = PackedM31::broadcast(BaseField::from_u32_unchecked(1 << 15));
 
     // Numerator: enabler (sum of opcode flags)
     let enabler: Vec<PackedM31> = (0..simd_size)
@@ -263,28 +239,20 @@ pub fn register_multiplicities(
         .collect();
     let diff_val_minus_1: Vec<PackedM31> = (0..simd_size).map(|i| cols.diff_val[i] - one).collect();
 
-    // prefix_sum_final = sum of diff_markers
+    // prefix_sum_final = sum of diff_markers (2 limbs)
     let prefix_sum_final: Vec<PackedM31> = (0..simd_size)
-        .map(|i| {
-            cols.diff_marker_0[i]
-                + cols.diff_marker_1[i]
-                + cols.diff_marker_2[i]
-                + cols.diff_marker_3[i]
-        })
+        .map(|i| cols.diff_marker_0[i] + cols.diff_marker_1[i])
         .collect();
 
-    // rs1_msl_adjusted = rs1_msl_felt + opcode_slti_flag * 128
+    // rs1_msl_adjusted = rs1_msl_felt + opcode_slti_flag * 2^15
     let rs1_msl_adjusted: Vec<PackedM31> = (0..simd_size)
-        .map(|i| cols.rs1_msl_felt[i] + cols.opcode_slti_flag[i] * pow2_7)
+        .map(|i| cols.rs1_msl_felt[i] + cols.opcode_slti_flag[i] * pow2_15)
         .collect();
 
-    // imm_1_times_2 = 2 * imm_1
-    let imm_1_times_2: Vec<PackedM31> = (0..simd_size).map(|i| two * cols.imm_1[i]).collect();
-
-    // Register range_check_8_8_4: (rs1_msl_adjusted, imm_0, 2*imm_1)
+    // Register range_check_16: (rs1_msl_adjusted)
     counters
-        .range_check_8_8_4
-        .register_many(&enabler, &[&rs1_msl_adjusted, cols.imm_0, &imm_1_times_2]);
+        .range_check_16
+        .register_many(&enabler, &[&rs1_msl_adjusted]);
 
     // Register range_check_20: (clk - rs1_clk_prev)
     counters

@@ -34,28 +34,12 @@ impl FrameworkEval for Eval {
     fn evaluate<E: EvalAtRow>(&self, mut eval: E) -> E {
         let cols = JalrColumns::from_eval(&mut eval);
 
-        // Section 11.2: Variables
-        let rs1 = [
-            cols.rs1_next_0.clone(),
-            cols.rs1_next_1.clone(),
-            cols.rs1_next_2.clone(),
-            cols.rs1_next_3.clone(),
-        ];
-        let rd = [
-            cols.rd_next_0.clone(),
-            cols.rd_next_1.clone(),
-            cols.rd_next_2.clone(),
-            cols.rd_next_3.clone(),
-        ];
+        // Section 11.2: Variables (2x16-bit limbs)
+        let rs1 = [cols.rs1_next_0.clone(), cols.rs1_next_1.clone()];
+        let rd = [cols.rd_next_0.clone(), cols.rd_next_1.clone()];
 
-        let rs1_felt = rs1[0].clone()
-            + pow2::<E>(8) * rs1[1].clone()
-            + pow2::<E>(16) * rs1[2].clone()
-            + pow2::<E>(24) * rs1[3].clone();
-        let rd_felt = rd[0].clone()
-            + pow2::<E>(8) * rd[1].clone()
-            + pow2::<E>(16) * rd[2].clone()
-            + pow2::<E>(24) * rd[3].clone();
+        let rs1_felt = rs1[0].clone() + pow2::<E>(16) * rs1[1].clone();
+        let rd_felt = rd[0].clone() + pow2::<E>(16) * rd[1].clone();
 
         let opcode_jalr_id = E::F::from(BaseField::from_u32_unchecked(Opcode::Jalr as u32));
 
@@ -86,20 +70,24 @@ impl FrameworkEval for Eval {
         // LogUp Relations (Section 11.3 from airs.md)
         // =====================================================================
 
-        // Program access (I-type): - enabler * Program(pc, opcode_jalr_id, rd_idx, rs1_idx, imm_felt)
+        // Program access (I-type): - enabler * Program(pc, inst_value_0, inst_value_1)
+        // inst_value_0 = opcode_id + 256 * rd_addr + 8192 * rs1_addr
+        // inst_value_1 = imm_felt
+        let inst_value_0 = opcode_jalr_id.clone()
+            + pow2::<E>(8) * cols.rd_addr.clone()
+            + pow2::<E>(13) * cols.rs1_addr.clone();
+        let inst_value_1 = cols.imm_felt.clone();
         add_to_relation!(
             eval,
             self.relations.program_access,
             -cols.enabler.clone(),
             cols.pc,
-            opcode_jalr_id.clone(),
-            cols.rd_addr,
-            cols.rs1_addr,
-            cols.imm_felt
+            inst_value_0,
+            inst_value_1
         );
 
         // Read from rs1
-        // - enabler * Memory(REG_AS, rs1_idx, rs1_prev_clk, rs1[0..3])
+        // - enabler * Memory(REG_AS, rs1_idx, rs1_prev_clk, rs1[0..1])
         add_to_relation!(
             eval,
             self.relations.memory_access,
@@ -108,11 +96,9 @@ impl FrameworkEval for Eval {
             cols.rs1_addr,
             cols.rs1_clk_prev,
             cols.rs1_prev_0,
-            cols.rs1_prev_1,
-            cols.rs1_prev_2,
-            cols.rs1_prev_3
+            cols.rs1_prev_1
         );
-        // + enabler * Memory(REG_AS, rs1_idx, clk, rs1[0..3])
+        // + enabler * Memory(REG_AS, rs1_idx, clk, rs1[0..1])
         add_to_relation!(
             eval,
             self.relations.memory_access,
@@ -121,9 +107,7 @@ impl FrameworkEval for Eval {
             cols.rs1_addr,
             cols.clk,
             cols.rs1_next_0,
-            cols.rs1_next_1,
-            cols.rs1_next_2,
-            cols.rs1_next_3
+            cols.rs1_next_1
         );
         // - RC_20(clk - rs1_prev_clk)
         add_to_relation!(
@@ -133,14 +117,20 @@ impl FrameworkEval for Eval {
             cols.clk.clone() - cols.rs1_clk_prev.clone()
         );
 
-        // Check that rs1 is a M31
-        // - RC_M31(rs1[0], rs1[3])
+        // Check that rs1 limbs are in range
+        // - RC_16(rs1[0])
         add_to_relation!(
             eval,
-            self.relations.range_check_m31,
+            self.relations.range_check_16,
             -cols.enabler.clone(),
-            rs1[0].clone(),
-            rs1[3].clone()
+            rs1[0].clone()
+        );
+        // - RC_16(rs1[1])
+        add_to_relation!(
+            eval,
+            self.relations.range_check_16,
+            -cols.enabler.clone(),
+            rs1[1].clone()
         );
 
         // Register state transition
@@ -161,26 +151,24 @@ impl FrameworkEval for Eval {
             cols.clk.clone() + E::F::one()
         );
 
-        // Check that rd is a M31
-        // - RC_8_8(rd[1], rd[2])
+        // Check that rd limbs are in range
+        // - RC_16(rd[0])
         add_to_relation!(
             eval,
-            self.relations.range_check_8_8,
+            self.relations.range_check_16,
             -cols.enabler.clone(),
-            rd[1].clone(),
-            rd[2].clone()
+            rd[0].clone()
         );
-        // - RC_M31(rd[0], rd[3])
+        // - RC_16(rd[1])
         add_to_relation!(
             eval,
-            self.relations.range_check_m31,
+            self.relations.range_check_16,
             -cols.enabler.clone(),
-            rd[0].clone(),
-            rd[3].clone()
+            rd[1].clone()
         );
 
         // Write to rd
-        // - enabler * Memory(REG_AS, rd_idx, rd_prev_clk, rd_prev[0..3])
+        // - enabler * Memory(REG_AS, rd_idx, rd_prev_clk, rd_prev[0..1])
         add_to_relation!(
             eval,
             self.relations.memory_access,
@@ -189,11 +177,9 @@ impl FrameworkEval for Eval {
             cols.rd_addr,
             cols.rd_clk_prev,
             cols.rd_prev_0,
-            cols.rd_prev_1,
-            cols.rd_prev_2,
-            cols.rd_prev_3
+            cols.rd_prev_1
         );
-        // + enabler * Memory(REG_AS, rd_idx, clk, rd[0..3])
+        // + enabler * Memory(REG_AS, rd_idx, clk, rd[0..1])
         add_to_relation!(
             eval,
             self.relations.memory_access,
@@ -202,9 +188,7 @@ impl FrameworkEval for Eval {
             cols.rd_addr,
             cols.clk,
             rd[0].clone(),
-            rd[1].clone(),
-            rd[2].clone(),
-            rd[3].clone()
+            rd[1].clone()
         );
         // - RC_20(clk - rd_prev_clk)
         add_to_relation!(

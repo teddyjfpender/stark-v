@@ -167,6 +167,19 @@ impl PublicData {
     pub fn logup_sum(&self, relations: &Relations) -> QM31 {
         let mut values_to_inverse: Vec<QM31> = Vec::new();
 
+        #[cfg(feature = "track-relations")]
+        {
+            eprintln!("=== public_data.logup_sum() ===");
+            eprintln!("clock: {}", self.clock);
+            eprintln!("initial_pc: {}, final_pc: {}", self.initial_pc, self.final_pc);
+            eprintln!("program_root: {:?}", self.program_root);
+            eprintln!("initial_rw_root: {:?}", self.initial_rw_root);
+            eprintln!("final_rw_root: {:?}", self.final_rw_root);
+            eprintln!("reg_last_clk non-zero: {:?}", self.reg_last_clk.iter().enumerate().filter(|(_, c)| **c > 0).collect::<Vec<_>>());
+            eprintln!("input_words count: {}", self.io_entries.input_words.len());
+            eprintln!("output_words count: {}", self.io_entries.output_words.len());
+        }
+
         // Registers state: emit initial (pc, clk=1), consume final (pc, clk=clock+1).
         if self.clock > 0 {
             let initial_clk = M31::from(1u32);
@@ -200,66 +213,67 @@ impl PublicData {
         }
 
         // Register memory access: emit initial state (clk=0), consume final state (clk=last).
+        // Uses 2x16-bit limbs: [reg_as, addr, clk, limb_0, limb_1]
         let reg_as = M31::zero();
         for (idx, &last_clk) in self.reg_last_clk.iter().enumerate() {
             if last_clk == 0 {
                 continue;
             }
             let addr = M31::from(idx as u32);
-            let init_bytes = self.initial_regs[idx].to_le_bytes();
+            let init_val = self.initial_regs[idx];
+            let init_limb_0 = M31::from(init_val & 0xFFFF);
+            let init_limb_1 = M31::from((init_val >> 16) & 0xFFFF);
             values_to_inverse.push(relations.memory_access.combine(&[
                 reg_as,
                 addr,
                 M31::zero(),
-                M31::from(init_bytes[0] as u32),
-                M31::from(init_bytes[1] as u32),
-                M31::from(init_bytes[2] as u32),
-                M31::from(init_bytes[3] as u32),
+                init_limb_0,
+                init_limb_1,
             ]));
 
-            let final_bytes = self.final_regs[idx].to_le_bytes();
+            let final_val = self.final_regs[idx];
+            let final_limb_0 = M31::from(final_val & 0xFFFF);
+            let final_limb_1 = M31::from((final_val >> 16) & 0xFFFF);
             let final_access: QM31 = relations.memory_access.combine(&[
                 reg_as,
                 addr,
                 M31::from(last_clk),
-                M31::from(final_bytes[0] as u32),
-                M31::from(final_bytes[1] as u32),
-                M31::from(final_bytes[2] as u32),
-                M31::from(final_bytes[3] as u32),
+                final_limb_0,
+                final_limb_1,
             ]);
             values_to_inverse.push(-final_access);
         }
 
         // Input memory: emit initial values at clk=0.
+        // Uses 2x16-bit limbs: [rw_as, addr, clk, limb_0, limb_1]
         let rw_as = M31::one();
         for (idx, &word) in self.io_entries.input_words.iter().enumerate() {
             let addr = self
                 .io_entries
                 .input_start
                 .wrapping_add((idx as u32).saturating_mul(4));
-            let bytes = word.to_le_bytes();
+            let limb_0 = M31::from(word & 0xFFFF);
+            let limb_1 = M31::from((word >> 16) & 0xFFFF);
             values_to_inverse.push(relations.memory_access.combine(&[
                 rw_as,
                 M31::from(addr),
                 M31::zero(),
-                M31::from(bytes[0] as u32),
-                M31::from(bytes[1] as u32),
-                M31::from(bytes[2] as u32),
-                M31::from(bytes[3] as u32),
+                limb_0,
+                limb_1,
             ]));
         }
 
         // Output memory: consume final values at last access clock.
+        // Uses 2x16-bit limbs: [rw_as, addr, clk, limb_0, limb_1]
         for word in &self.io_entries.output_words {
-            let bytes = word.value.to_le_bytes();
+            let limb_0 = M31::from(word.value & 0xFFFF);
+            let limb_1 = M31::from((word.value >> 16) & 0xFFFF);
             let final_access: QM31 = relations.memory_access.combine(&[
                 rw_as,
                 M31::from(word.addr),
                 M31::from(word.clk),
-                M31::from(bytes[0] as u32),
-                M31::from(bytes[1] as u32),
-                M31::from(bytes[2] as u32),
-                M31::from(bytes[3] as u32),
+                limb_0,
+                limb_1,
             ]);
             values_to_inverse.push(-final_access);
         }
@@ -268,8 +282,16 @@ impl PublicData {
             return QM31::zero();
         }
 
+        #[cfg(feature = "track-relations")]
+        eprintln!("values_to_inverse count: {}", values_to_inverse.len());
+
         let inverses = QM31::batch_inverse(&values_to_inverse);
-        inverses.iter().sum()
+        let sum: QM31 = inverses.iter().sum();
+
+        #[cfg(feature = "track-relations")]
+        eprintln!("public_data logup_sum: {:?}", sum);
+
+        sum
     }
 }
 

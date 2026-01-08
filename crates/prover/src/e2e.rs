@@ -206,10 +206,9 @@ macro_rules! test_bin_e2e {
                     }
 
                     add_preprocessed_entries!(bitwise);
+                    add_preprocessed_entries!(range_check_16);
                     add_preprocessed_entries!(range_check_20);
                     add_preprocessed_entries!(range_check_8_8);
-                    add_preprocessed_entries!(range_check_8_11);
-                    add_preprocessed_entries!(range_check_8_8_4);
                     add_preprocessed_entries!(range_check_m31);
 
                     let summary = RelationSummary::summarize_relations(&all_entries).cleaned();

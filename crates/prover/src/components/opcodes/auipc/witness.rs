@@ -66,16 +66,17 @@ pub fn gen_interaction_trace(
     // LogUp entries (same order as AIR)
     // =====================================================================
 
-    // 1. program_access: -enabler * (pc, opcode_auipc_id, rd_addr, imm_felt, 0)
+    // 1. program_access: -enabler * (pc, inst_value_0, inst_value_1)
+    // Pack instruction data into 2x16-bit: value_0 = rd_addr << 8 | opcode_id, value_1 = imm low 16 bits
+    let pow2_8 = PackedM31::broadcast(BaseField::from_u32_unchecked(256));
+    let inst_value_0: Vec<PackedM31> = (0..simd_size)
+        .map(|i| opcode_id_col[i] + pow2_8 * cols.rd_addr[i])
+        .collect();
+    // imm_felt is the 20-bit immediate shifted left by 12 (U-type), pack as 2x16-bit
+    let inst_value_1: Vec<PackedM31> = cols.imm_felt.iter().copied().collect();
     let program_denom = combine!(
         relations.program_access,
-        [
-            cols.pc,
-            &opcode_id_col,
-            cols.rd_addr,
-            cols.imm_felt,
-            &zero_col
-        ]
+        [cols.pc, &inst_value_0, &inst_value_1]
     );
 
     // 2. registers_state: -enabler * (pc, clk)
@@ -93,22 +94,22 @@ pub fn gen_interaction_trace(
     // 3. registers_state: +enabler * (pc+4, clk+1)
     let registers_write_denom = combine!(relations.registers_state, [&pc_plus_4, &clk_plus_1]);
 
-    // 4. range_check_8_8: -1 * (rd_next_1, rd_next_2)
-    let rc_8_8_denom = combine!(relations.range_check_8_8, [cols.rd_next_1, cols.rd_next_2]);
+    // 4. range_check_16: -enabler * (rd_next_0)
+    let rc_16_denom = combine!(relations.range_check_16, [cols.rd_next_0]);
 
     // Pair 3+4
     write_pair!(
         &pos_enabler,
         &registers_write_denom,
         &neg_enabler,
-        &rc_8_8_denom,
+        &rc_16_denom,
         logup_gen
     );
 
-    // 5. range_check_m31: -1 * (rd_next_0, rd_next_3)
-    let rc_m31_denom = combine!(relations.range_check_m31, [cols.rd_next_0, cols.rd_next_3]);
+    // 5. range_check_m31: -enabler * (rd_next_1) - checks high limb < 2^15 for M31 validity
+    let rc_m31_denom = combine!(relations.range_check_m31, [cols.rd_next_1]);
 
-    // 6. memory_access: -enabler * (0, rd_addr, rd_clk_prev, rd_prev_0..3)
+    // 6. memory_access: -enabler * (0, rd_addr, rd_clk_prev, rd_prev_0, rd_prev_1)
     let mem_read_denom = combine!(
         relations.memory_access,
         [
@@ -116,13 +117,11 @@ pub fn gen_interaction_trace(
             cols.rd_addr,
             cols.rd_clk_prev,
             cols.rd_prev_0,
-            cols.rd_prev_1,
-            cols.rd_prev_2,
-            cols.rd_prev_3
+            cols.rd_prev_1
         ]
     );
 
-    // Pair 5+6: -1 and -enabler
+    // Pair 5+6: -enabler and -enabler
     write_pair!(
         &neg_enabler,
         &rc_m31_denom,
@@ -131,7 +130,7 @@ pub fn gen_interaction_trace(
         logup_gen
     );
 
-    // 7. memory_access: +enabler * (0, rd_addr, clk, rd_next_0..3)
+    // 7. memory_access: +enabler * (0, rd_addr, clk, rd_next_0, rd_next_1)
     let mem_write_denom = combine!(
         relations.memory_access,
         [
@@ -139,13 +138,11 @@ pub fn gen_interaction_trace(
             cols.rd_addr,
             cols.clk,
             cols.rd_next_0,
-            cols.rd_next_1,
-            cols.rd_next_2,
-            cols.rd_next_3
+            cols.rd_next_1
         ]
     );
 
-    // 8. range_check_20: -1 * (clk - rd_clk_prev)
+    // 8. range_check_20: -enabler * (clk - rd_clk_prev)
     let rc_20_denom = combine!(relations.range_check_20, [&clk_minus_rd_clk_prev]);
 
     // Pair 7+8
@@ -181,15 +178,15 @@ pub fn register_multiplicities(
         .map(|i| cols.clk[i] - cols.rd_clk_prev[i])
         .collect();
 
-    // Register range_check_8_8: (rd_next_1, rd_next_2)
+    // Register range_check_16: (rd_next_0)
     counters
-        .range_check_8_8
-        .register_many(&enabler, &[cols.rd_next_1, cols.rd_next_2]);
+        .range_check_16
+        .register_many(&enabler, &[cols.rd_next_0]);
 
-    // Register range_check_m31: (rd_next_0, rd_next_3)
+    // Register range_check_m31: (rd_next_1) - checks high limb < 2^15
     counters
         .range_check_m31
-        .register_many(&enabler, &[cols.rd_next_0, cols.rd_next_3]);
+        .register_many(&enabler, &[cols.rd_next_1]);
 
     // Register range_check_20: (clk - rd_clk_prev)
     counters

@@ -13,21 +13,23 @@ use crate::{Cpu, DecodedInst};
 // =============================================================================
 
 /// Compute witness columns for branch_eq family
+/// Updated for 2x16-bit limb representation.
 fn compute_branch_eq_witness(rs1_val: u32, rs2_val: u32) -> BranchEqWitness {
-    let rs1_bytes = rs1_val.to_le_bytes();
-    let rs2_bytes = rs2_val.to_le_bytes();
+    // Extract 16-bit limbs (little-endian)
+    let rs1_limbs = [(rs1_val & 0xFFFF) as u16, ((rs1_val >> 16) & 0xFFFF) as u16];
+    let rs2_limbs = [(rs2_val & 0xFFFF) as u16, ((rs2_val >> 16) & 0xFFFF) as u16];
 
     // diff_inv_marker[i] = (rs1[i] - rs2[i])^-1 if rs1[i] != rs2[i], else 0
-    let mut diff_inv_marker = [0u32; 4];
-    for i in 0..4 {
-        if rs1_bytes[i] != rs2_bytes[i] {
+    let mut diff_inv_marker = [0u32; 2];
+    for i in 0..2 {
+        if rs1_limbs[i] != rs2_limbs[i] {
             // Compute the difference in M31 (handling potential wrap-around)
-            let diff = if rs1_bytes[i] > rs2_bytes[i] {
-                (rs1_bytes[i] - rs2_bytes[i]) as u32
+            let diff = if rs1_limbs[i] > rs2_limbs[i] {
+                (rs1_limbs[i] - rs2_limbs[i]) as u32
             } else {
-                // rs2_bytes[i] > rs1_bytes[i], so diff is negative
-                // In M31: P - (rs2_bytes[i] - rs1_bytes[i])
-                super::utils::M31_P - (rs2_bytes[i] - rs1_bytes[i]) as u32
+                // rs2_limbs[i] > rs1_limbs[i], so diff is negative
+                // In M31: P - (rs2_limbs[i] - rs1_limbs[i])
+                super::utils::M31_P - (rs2_limbs[i] - rs1_limbs[i]) as u32
             };
             diff_inv_marker[i] = m31_inverse(diff);
             break; // Only need the first difference
@@ -38,7 +40,7 @@ fn compute_branch_eq_witness(rs1_val: u32, rs2_val: u32) -> BranchEqWitness {
 }
 
 struct BranchEqWitness {
-    diff_inv_marker: [u32; 4],
+    diff_inv_marker: [u32; 2],
 }
 
 pub fn beq(cpu: &mut Cpu, inst: &DecodedInst, tracer: &mut Tracer) {
@@ -59,7 +61,7 @@ pub fn beq(cpu: &mut Cpu, inst: &DecodedInst, tracer: &mut Tracer) {
     // opcode flags: beq=1, bne=0
     trace_op!(branch_eq: tracer, old_pc, rs1, rs2,
         imm_felt, cmp_result,
-        w.diff_inv_marker[0], w.diff_inv_marker[1], w.diff_inv_marker[2], w.diff_inv_marker[3],
+        w.diff_inv_marker[0], w.diff_inv_marker[1],
         1, 0
     );
 }
@@ -82,7 +84,7 @@ pub fn bne(cpu: &mut Cpu, inst: &DecodedInst, tracer: &mut Tracer) {
     // opcode flags: beq=0, bne=1
     trace_op!(branch_eq: tracer, old_pc, rs1, rs2,
         imm_felt, cmp_result,
-        w.diff_inv_marker[0], w.diff_inv_marker[1], w.diff_inv_marker[2], w.diff_inv_marker[3],
+        w.diff_inv_marker[0], w.diff_inv_marker[1],
         0, 1
     );
 }
@@ -116,7 +118,7 @@ pub fn blt(cpu: &mut Cpu, inst: &DecodedInst, tracer: &mut Tracer) {
     trace_op!(branch_lt: tracer, old_pc, rs1, rs2,
         w.rs1_msl_felt, w.rs2_msl_felt,
         imm_felt, cmp_result, cmp_lt,
-        w.diff_marker[0], w.diff_marker[1], w.diff_marker[2], w.diff_marker[3],
+        w.diff_marker[0], w.diff_marker[1],
         w.diff_val, branch_target,
         1, 0, 0, 0
     );
@@ -143,7 +145,7 @@ pub fn bltu(cpu: &mut Cpu, inst: &DecodedInst, tracer: &mut Tracer) {
     trace_op!(branch_lt: tracer, old_pc, rs1, rs2,
         w.rs1_msl_felt, w.rs2_msl_felt,
         imm_felt, cmp_result, cmp_lt,
-        w.diff_marker[0], w.diff_marker[1], w.diff_marker[2], w.diff_marker[3],
+        w.diff_marker[0], w.diff_marker[1],
         w.diff_val, branch_target,
         0, 1, 0, 0
     );
@@ -178,7 +180,7 @@ pub fn bge(cpu: &mut Cpu, inst: &DecodedInst, tracer: &mut Tracer) {
     trace_op!(branch_lt: tracer, old_pc, rs1, rs2,
         w.rs1_msl_felt, w.rs2_msl_felt,
         imm_felt, cmp_result, cmp_lt,
-        w.diff_marker[0], w.diff_marker[1], w.diff_marker[2], w.diff_marker[3],
+        w.diff_marker[0], w.diff_marker[1],
         w.diff_val, branch_target,
         0, 0, 1, 0
     );
@@ -205,7 +207,7 @@ pub fn bgeu(cpu: &mut Cpu, inst: &DecodedInst, tracer: &mut Tracer) {
     trace_op!(branch_lt: tracer, old_pc, rs1, rs2,
         w.rs1_msl_felt, w.rs2_msl_felt,
         imm_felt, cmp_result, cmp_lt,
-        w.diff_marker[0], w.diff_marker[1], w.diff_marker[2], w.diff_marker[3],
+        w.diff_marker[0], w.diff_marker[1],
         w.diff_val, branch_target,
         0, 0, 0, 1
     );

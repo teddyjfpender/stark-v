@@ -37,8 +37,6 @@ pub fn gen_interaction_trace(
     let zero = PackedM31::zero();
     let one = PackedM31::broadcast(BaseField::one());
     let four = PackedM31::broadcast(BaseField::from_u32_unchecked(4));
-    let pow2_14 = PackedM31::broadcast(BaseField::from_u32_unchecked(1 << 14));
-    let quarter_inv = PackedM31::broadcast(BaseField::from_u32_unchecked(4).inverse());
 
     let opcode_lb = PackedM31::broadcast(BaseField::from_u32_unchecked(Opcode::Lb as u32));
     let opcode_lh = PackedM31::broadcast(BaseField::from_u32_unchecked(Opcode::Lh as u32));
@@ -89,13 +87,8 @@ pub fn gen_interaction_trace(
     let src_as = is_load.clone();
     let dst_as = is_store.clone();
 
-    // dst[3] with sign handling from msb constraint
-    let dst_3: Vec<PackedM31> = cols.dst_next_3.to_vec();
-
-    // base[0] - shift_amount alignment check value
-    let alignment_check: Vec<PackedM31> = (0..simd_size)
-        .map(|i| (cols.rs1_next_0[i] - cols.shift_amount[i]) * quarter_inv * pow2_14)
-        .collect();
+    // dst[1] (high limb) for the 2x16-bit layout
+    let dst_1: Vec<PackedM31> = cols.dst_next_1.to_vec();
 
     let pc_plus_4: Vec<PackedM31> = (0..simd_size).map(|i| cols.pc[i] + four).collect();
     let clk_plus_1: Vec<PackedM31> = (0..simd_size).map(|i| cols.clk[i] + one).collect();
@@ -117,16 +110,16 @@ pub fn gen_interaction_trace(
     // LogUp entries (same order as AIR)
     // =====================================================================
 
-    // 1. program_access: -enabler * (pc, expected_opcode_id, rs1_addr, r2_idx, imm_felt)
+    // 1. program_access: -enabler * (pc, inst_value_0, inst_value_1)
+    // For load/store: inst_value_0 = opcode_id + 256*r2_idx + 8192*rs1_addr, inst_value_1 = imm_felt
+    let pow2_8 = PackedM31::broadcast(BaseField::from_u32_unchecked(256));
+    let pow2_13 = PackedM31::broadcast(BaseField::from_u32_unchecked(8192));
+    let inst_value_0: Vec<PackedM31> = (0..simd_size)
+        .map(|i| expected_opcode_id[i] + pow2_8 * cols.r2_idx[i] + pow2_13 * cols.rs1_addr[i])
+        .collect();
     let program_denom = combine!(
         relations.program_access,
-        [
-            cols.pc,
-            &expected_opcode_id,
-            cols.rs1_addr,
-            cols.r2_idx,
-            cols.imm_felt
-        ]
+        [cols.pc, &inst_value_0, cols.imm_felt]
     );
 
     // 2. registers_state: -enabler * (pc, clk)
@@ -143,7 +136,8 @@ pub fn gen_interaction_trace(
     // 3. registers_state: +enabler * (pc + 4, clk + 1)
     let registers_write_denom = combine!(relations.registers_state, [&pc_plus_4, &clk_plus_1]);
 
-    // 4. memory_access: -enabler * (0, rs1_addr, rs1_clk_prev, rs1_prev_0..3)
+    // 4. memory_access: -enabler * (0, rs1_addr, rs1_clk_prev, limb_0, limb_1)
+    // memory_access now takes 5 elements: addr_space, addr, clk, limb_0, limb_1
     let rs1_read_denom = combine!(
         relations.memory_access,
         [
@@ -151,9 +145,7 @@ pub fn gen_interaction_trace(
             cols.rs1_addr,
             cols.rs1_clk_prev,
             cols.rs1_prev_0,
-            cols.rs1_prev_1,
-            cols.rs1_prev_2,
-            cols.rs1_prev_3
+            cols.rs1_prev_1
         ]
     );
 
@@ -165,7 +157,7 @@ pub fn gen_interaction_trace(
         logup_gen
     );
 
-    // 5. memory_access: +enabler * (0, rs1_addr, clk, rs1_next_0..3)
+    // 5. memory_access: +enabler * (0, rs1_addr, clk, limb_0, limb_1)
     let rs1_write_denom = combine!(
         relations.memory_access,
         [
@@ -173,9 +165,7 @@ pub fn gen_interaction_trace(
             cols.rs1_addr,
             cols.clk,
             cols.rs1_next_0,
-            cols.rs1_next_1,
-            cols.rs1_next_2,
-            cols.rs1_next_3
+            cols.rs1_next_1
         ]
     );
 
@@ -190,24 +180,21 @@ pub fn gen_interaction_trace(
         logup_gen
     );
 
-    // 7. range_check_20: -1 * alignment_check
-    let rc_20_align_denom = combine!(relations.range_check_20, [&alignment_check]);
+    // 7. range_check_16: -1 * base[0]
+    let rc_16_base0_denom = combine!(relations.range_check_16, [cols.rs1_next_0]);
 
-    // 8. range_check_m31: -1 * (base[0], base[3])
-    let rc_m31_base_denom = combine!(
-        relations.range_check_m31,
-        [cols.rs1_next_0, cols.rs1_next_3]
-    );
+    // 8. range_check_16: -1 * base[1]
+    let rc_16_base1_denom = combine!(relations.range_check_16, [cols.rs1_next_1]);
 
     write_pair!(
         &neg_enabler,
-        &rc_20_align_denom,
+        &rc_16_base0_denom,
         &neg_enabler,
-        &rc_m31_base_denom,
+        &rc_16_base1_denom,
         logup_gen
     );
 
-    // 9. memory_access: -enabler * (src_as, src_addr_selector, src_clk_prev, src_prev_0..3)
+    // 9. memory_access: -enabler * (src_as, src_addr_selector, src_clk_prev, limb_0, limb_1)
     let src_read_denom = combine!(
         relations.memory_access,
         [
@@ -215,13 +202,11 @@ pub fn gen_interaction_trace(
             cols.src_addr_selector,
             cols.src_clk_prev,
             cols.src_prev_0,
-            cols.src_prev_1,
-            cols.src_prev_2,
-            cols.src_prev_3
+            cols.src_prev_1
         ]
     );
 
-    // 10. memory_access: +enabler * (src_as, src_addr_selector, clk, src_next_0..3)
+    // 10. memory_access: +enabler * (src_as, src_addr_selector, clk, limb_0, limb_1)
     let src_write_denom = combine!(
         relations.memory_access,
         [
@@ -229,9 +214,7 @@ pub fn gen_interaction_trace(
             cols.src_addr_selector,
             cols.clk,
             cols.src_next_0,
-            cols.src_next_1,
-            cols.src_next_2,
-            cols.src_next_3
+            cols.src_next_1
         ]
     );
 
@@ -246,7 +229,7 @@ pub fn gen_interaction_trace(
     // 11. range_check_20: -1 * (clk - src_clk_prev)
     let rc_20_src_denom = combine!(relations.range_check_20, [&clk_minus_src_clk_prev]);
 
-    // 12. memory_access: -enabler * (dst_as, dst_addr_selector, dst_clk_prev, dst_prev_0..3)
+    // 12. memory_access: -enabler * (dst_as, dst_addr_selector, dst_clk_prev, limb_0, limb_1)
     let dst_read_denom = combine!(
         relations.memory_access,
         [
@@ -254,9 +237,7 @@ pub fn gen_interaction_trace(
             cols.dst_addr_selector,
             cols.dst_clk_prev,
             cols.dst_prev_0,
-            cols.dst_prev_1,
-            cols.dst_prev_2,
-            cols.dst_prev_3
+            cols.dst_prev_1
         ]
     );
 
@@ -268,7 +249,7 @@ pub fn gen_interaction_trace(
         logup_gen
     );
 
-    // 13. memory_access: +enabler * (dst_as, dst_addr_selector, clk, dst_next_0..3)
+    // 13. memory_access: +enabler * (dst_as, dst_addr_selector, clk, limb_0, limb_1)
     let dst_write_denom = combine!(
         relations.memory_access,
         [
@@ -276,9 +257,7 @@ pub fn gen_interaction_trace(
             cols.dst_addr_selector,
             cols.clk,
             cols.dst_next_0,
-            cols.dst_next_1,
-            cols.dst_next_2,
-            &dst_3
+            &dst_1
         ]
     );
 
@@ -309,9 +288,6 @@ pub fn register_multiplicities(
     let cols = LoadStoreColumns::from_iter(trace.iter().map(|eval| &eval.values.data));
     let simd_size = cols.clk.len();
 
-    let pow2_14 = PackedM31::broadcast(BaseField::from_u32_unchecked(1 << 14));
-    let quarter_inv = PackedM31::broadcast(BaseField::from_u32_unchecked(4).inverse());
-
     // Numerator: enabler (sum of opcode flags)
     let enabler: Vec<PackedM31> = (0..simd_size)
         .map(|i| {
@@ -330,11 +306,6 @@ pub fn register_multiplicities(
         .map(|i| cols.clk[i] - cols.rs1_clk_prev[i])
         .collect();
 
-    // alignment_check = (rs1_next_0 - shift_amount) * quarter_inv * pow2_14
-    let alignment_check: Vec<PackedM31> = (0..simd_size)
-        .map(|i| (cols.rs1_next_0[i] - cols.shift_amount[i]) * quarter_inv * pow2_14)
-        .collect();
-
     let clk_minus_src_clk_prev: Vec<PackedM31> = (0..simd_size)
         .map(|i| cols.clk[i] - cols.src_clk_prev[i])
         .collect();
@@ -345,14 +316,14 @@ pub fn register_multiplicities(
     counters
         .range_check_20
         .register_many(&enabler, &[&clk_minus_rs1_clk_prev]);
-    counters
-        .range_check_20
-        .register_many(&enabler, &[&alignment_check]);
 
-    // Register range_check_m31: (rs1_next_0, rs1_next_3) for base address
+    // Register range_check_16: base limbs (rs1_next_0, rs1_next_1)
     counters
-        .range_check_m31
-        .register_many(&enabler, &[cols.rs1_next_0, cols.rs1_next_3]);
+        .range_check_16
+        .register_many(&enabler, &[cols.rs1_next_0]);
+    counters
+        .range_check_16
+        .register_many(&enabler, &[cols.rs1_next_1]);
 
     counters
         .range_check_20

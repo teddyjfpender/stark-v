@@ -18,10 +18,9 @@
 //! 3. Add `new_table: col1, col2;` to the `preprocessed` section in `relations!`
 
 pub mod bitwise;
+pub mod range_check_16;
 pub mod range_check_20;
-pub mod range_check_8_11;
 pub mod range_check_8_8;
-pub mod range_check_8_8_4;
 pub mod range_check_m31;
 
 // Re-export core types from relations module

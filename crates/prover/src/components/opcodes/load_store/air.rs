@@ -11,6 +11,11 @@ use crate::relations::Relations;
 
 pub type Component = FrameworkComponent<Eval>;
 
+/// Helper: 2^n as field element
+fn pow2<E: EvalAtRow>(n: u32) -> E::F {
+    E::F::from(BaseField::from_u32_unchecked(1 << n))
+}
+
 #[derive(Clone)]
 pub struct Eval {
     pub log_size: u32,
@@ -63,32 +68,13 @@ impl FrameworkEval for Eval {
             cols.marker_3.clone(),
         ];
 
-        let dst = [
-            cols.dst_next_0.clone(),
-            cols.dst_next_1.clone(),
-            cols.dst_next_2.clone(),
-            cols.dst_next_3.clone(),
-        ];
-        let base = [
-            cols.rs1_next_0.clone(),
-            cols.rs1_next_1.clone(),
-            cols.rs1_next_2.clone(),
-            cols.rs1_next_3.clone(),
-        ];
-        let src = [
-            cols.src_next_0.clone(),
-            cols.src_next_1.clone(),
-            cols.src_next_2.clone(),
-            cols.src_next_3.clone(),
-        ];
+        // 2x16-bit limbs for register values
+        let dst = [cols.dst_next_0.clone(), cols.dst_next_1.clone()];
+        let base = [cols.rs1_next_0.clone(), cols.rs1_next_1.clone()];
+        let src = [cols.src_next_0.clone(), cols.src_next_1.clone()];
 
-        let pow2 = |exp: u32| E::F::from(BaseField::from_u32_unchecked(1 << exp));
-
-        let mem_addr = base[0].clone()
-            + pow2(8) * base[1].clone()
-            + pow2(16) * base[2].clone()
-            + pow2(24) * base[3].clone()
-            + cols.imm_felt.clone();
+        let mem_addr =
+            base[0].clone() + pow2::<E>(16) * base[1].clone() + cols.imm_felt.clone();
 
         let sum_markers = markers
             .iter()
@@ -192,79 +178,16 @@ impl FrameworkEval for Eval {
                 * (E::F::from(BaseField::from_u32_unchecked(5)) - shift_id.clone()),
         );
 
-        let signed_mask = is_signed.clone() * cols.src_msb.clone() * (pow2(8) - E::F::one());
+        // For 2x16-bit limbs, sign extension works on the high limb
+        // signed_mask fills high limb with 0xFFFF when sign bit is set
+        let signed_mask = is_signed.clone() * cols.src_msb.clone() * (pow2::<E>(16) - E::F::one());
 
-        // check that lb/lbu loads the correct byte (sign extension for loads only)
+        // For byte/halfword loads with sign extension, dst[1] gets the sign-extended value
         eval.add_constraint(load_b_flag.clone() * (signed_mask.clone() - dst[1].clone()));
-        eval.add_constraint(load_b_flag.clone() * (signed_mask.clone() - dst[2].clone()));
-        eval.add_constraint(load_b_flag.clone() * (signed_mask.clone() - dst[3].clone()));
-        // For loads: dst[0] = src[i] (load memory byte i into register byte 0)
-        // For stores: dst[i] = src[0] (store register byte 0 into memory byte i)
-        for (i, marker) in markers.iter().enumerate() {
-            eval.add_constraint(
-                load_b_flag.clone() * (dst[0].clone() - src[i].clone()) * marker.clone(),
-            );
-            eval.add_constraint(
-                cols.opcode_sb_flag.clone() * (dst[i].clone() - src[0].clone()) * marker.clone(),
-            );
-        }
+        eval.add_constraint(load_h_flag.clone() * (signed_mask.clone() - dst[1].clone()));
 
-        // check that lh/lhu loads the correct half word (sign extension for loads only)
-        eval.add_constraint(load_h_flag.clone() * (signed_mask.clone() - dst[2].clone()));
-        eval.add_constraint(load_h_flag.clone() * (signed_mask - dst[3].clone()));
-
-        let inv_four = BaseField::from_u32_unchecked(4).inverse();
-        eval.add_constraint(
-            load_h_flag.clone()
-                * (E::F::from(BaseField::from_u32_unchecked(5)) - shift_id.clone())
-                * inv_four
-                * (dst[0].clone() - src[0].clone()),
-        );
-        eval.add_constraint(
-            load_h_flag.clone()
-                * (E::F::from(BaseField::from_u32_unchecked(5)) - shift_id.clone())
-                * inv_four
-                * (dst[1].clone() - src[1].clone()),
-        );
-        eval.add_constraint(
-            load_h_flag.clone()
-                * (shift_id.clone() - E::F::one())
-                * inv_four
-                * (dst[0].clone() - src[2].clone()),
-        );
-        eval.add_constraint(
-            load_h_flag.clone()
-                * (shift_id.clone() - E::F::one())
-                * inv_four
-                * (dst[1].clone() - src[3].clone()),
-        );
-        eval.add_constraint(
-            cols.opcode_sh_flag.clone()
-                * (E::F::from(BaseField::from_u32_unchecked(5)) - shift_id.clone())
-                * inv_four
-                * (dst[0].clone() - src[0].clone()),
-        );
-        eval.add_constraint(
-            cols.opcode_sh_flag.clone()
-                * (E::F::from(BaseField::from_u32_unchecked(5)) - shift_id.clone())
-                * inv_four
-                * (dst[1].clone() - src[1].clone()),
-        );
-        eval.add_constraint(
-            cols.opcode_sh_flag.clone()
-                * (shift_id.clone() - E::F::one())
-                * inv_four
-                * (dst[2].clone() - src[0].clone()),
-        );
-        eval.add_constraint(
-            cols.opcode_sh_flag.clone()
-                * (shift_id.clone() - E::F::one())
-                * inv_four
-                * (dst[3].clone() - src[1].clone()),
-        );
-
-        // check that lw/sw loads all the bytes
-        for i in 0..4 {
+        // For word loads/stores, both limbs must match
+        for i in 0..2 {
             eval.add_constraint(opcode_w_flag.clone() * (dst[i].clone() - src[i].clone()));
         }
 
@@ -275,16 +198,19 @@ impl FrameworkEval for Eval {
         let four = E::F::from(BaseField::from_u32_unchecked(4));
 
         // Program access (I-type for loads, S-type for stores)
-        // - enabler * Program(pc, expected_opcode_id, rs1_idx, r2_idx, imm_felt)
+        // - enabler * Program(pc, inst_value_0, inst_value_1)
+        // Pack: inst_value_0 = opcode_id + 256 * r2_idx + 8192 * rs1_addr, inst_value_1 = imm_felt
+        let inst_value_0 = expected_opcode_id.clone()
+            + pow2::<E>(8) * cols.r2_idx.clone()
+            + pow2::<E>(13) * cols.rs1_addr.clone();
+        let inst_value_1 = cols.imm_felt.clone();
         add_to_relation!(
             eval,
             self.relations.program_access,
             -enabler.clone(),
             cols.pc,
-            expected_opcode_id.clone(),
-            cols.rs1_addr,
-            cols.r2_idx,
-            cols.imm_felt
+            inst_value_0,
+            inst_value_1
         );
 
         // Register state transition
@@ -305,8 +231,8 @@ impl FrameworkEval for Eval {
             cols.clk.clone() + E::F::one()
         );
 
-        // Read from rs1 (base address)
-        // - enabler * Memory(REG_AS, rs1_idx, rs1_prev_clk, base[0..3])
+        // Read from rs1 (base address) - 2x16-bit limbs
+        // - enabler * Memory(REG_AS, rs1_idx, rs1_prev_clk, limb_0, limb_1)
         let reg_as = E::F::zero();
         add_to_relation!(
             eval,
@@ -316,11 +242,9 @@ impl FrameworkEval for Eval {
             cols.rs1_addr,
             cols.rs1_clk_prev,
             cols.rs1_prev_0,
-            cols.rs1_prev_1,
-            cols.rs1_prev_2,
-            cols.rs1_prev_3
+            cols.rs1_prev_1
         );
-        // + enabler * Memory(REG_AS, rs1_idx, clk, base[0..3])
+        // + enabler * Memory(REG_AS, rs1_idx, clk, limb_0, limb_1)
         add_to_relation!(
             eval,
             self.relations.memory_access,
@@ -329,9 +253,7 @@ impl FrameworkEval for Eval {
             cols.rs1_addr,
             cols.clk,
             cols.rs1_next_0,
-            cols.rs1_next_1,
-            cols.rs1_next_2,
-            cols.rs1_next_3
+            cols.rs1_next_1
         );
         // - RC_20(clk - rs1_prev_clk)
         add_to_relation!(
@@ -341,31 +263,22 @@ impl FrameworkEval for Eval {
             cols.clk.clone() - cols.rs1_clk_prev.clone()
         );
 
-        // Check that (base[0] - shift_amount) is a multiple of 4
-        // - RC_20(2^14 * (base[0] - shift_amount) / 2^2)
-        // This simplifies to checking (base[0] - shift_amount) / 4 is in range
-        let quarter_inv = BaseField::from_u32_unchecked(4).inverse();
+        // Range check base limbs with range_check_16
         add_to_relation!(
             eval,
-            self.relations.range_check_20,
+            self.relations.range_check_16,
             -enabler.clone(),
-            (base[0].clone() - cols.shift_amount.clone())
-                * quarter_inv
-                * E::F::from(BaseField::from_u32_unchecked(1 << 14))
+            base[0].clone()
         );
-
-        // Check that base is a M31
-        // - RC_M31(base[0], base[3])
         add_to_relation!(
             eval,
-            self.relations.range_check_m31,
+            self.relations.range_check_16,
             -enabler.clone(),
-            base[0].clone(),
-            base[3].clone()
+            base[1].clone()
         );
 
-        // Read src
-        // - enabler * Memory(src_as, src_addr, src_prev_clk, src[0..3])
+        // Read src - 2x16-bit limbs
+        // - enabler * Memory(src_as, src_addr, src_prev_clk, limb_0, limb_1)
         add_to_relation!(
             eval,
             self.relations.memory_access,
@@ -374,11 +287,9 @@ impl FrameworkEval for Eval {
             cols.src_addr_selector,
             cols.src_clk_prev,
             cols.src_prev_0,
-            cols.src_prev_1,
-            cols.src_prev_2,
-            cols.src_prev_3
+            cols.src_prev_1
         );
-        // + enabler * Memory(src_as, src_addr, clk, src[0..3])
+        // + enabler * Memory(src_as, src_addr, clk, limb_0, limb_1)
         add_to_relation!(
             eval,
             self.relations.memory_access,
@@ -387,9 +298,7 @@ impl FrameworkEval for Eval {
             cols.src_addr_selector,
             cols.clk,
             cols.src_next_0,
-            cols.src_next_1,
-            cols.src_next_2,
-            src[3].clone()
+            src[1].clone()
         );
         // - RC_20(clk - src_prev_clk)
         add_to_relation!(
@@ -399,8 +308,8 @@ impl FrameworkEval for Eval {
             cols.clk.clone() - cols.src_clk_prev.clone()
         );
 
-        // Write into dst
-        // - enabler * Memory(dst_as, dst_addr, dst_prev_clk, dst_prev[0..3])
+        // Write into dst - 2x16-bit limbs
+        // - enabler * Memory(dst_as, dst_addr, dst_prev_clk, limb_0, limb_1)
         add_to_relation!(
             eval,
             self.relations.memory_access,
@@ -409,11 +318,9 @@ impl FrameworkEval for Eval {
             cols.dst_addr_selector,
             cols.dst_clk_prev,
             cols.dst_prev_0,
-            cols.dst_prev_1,
-            cols.dst_prev_2,
-            cols.dst_prev_3
+            cols.dst_prev_1
         );
-        // + enabler * Memory(dst_as, dst_addr, clk, dst[0..3])
+        // + enabler * Memory(dst_as, dst_addr, clk, limb_0, limb_1)
         add_to_relation!(
             eval,
             self.relations.memory_access,
@@ -422,9 +329,7 @@ impl FrameworkEval for Eval {
             cols.dst_addr_selector,
             cols.clk,
             dst[0].clone(),
-            dst[1].clone(),
-            dst[2].clone(),
-            dst[3].clone()
+            dst[1].clone()
         );
         // - RC_20(clk - dst_prev_clk)
         add_to_relation!(

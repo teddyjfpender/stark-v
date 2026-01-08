@@ -44,6 +44,7 @@ pub fn gen_interaction_trace(
     let one = PackedM31::one();
     let four = PackedM31::broadcast(BaseField::from_u32_unchecked(4));
     let pow2_4 = PackedM31::broadcast(BaseField::from_u32_unchecked(16));
+    let pow2_8 = PackedM31::broadcast(BaseField::from_u32_unchecked(256));
     let pow2_12 = PackedM31::broadcast(BaseField::from_u32_unchecked(4096));
 
     // Create constant columns
@@ -62,8 +63,16 @@ pub fn gen_interaction_trace(
     // clk + 1
     let clk_plus_1: Vec<PackedM31> = (0..simd_size).map(|i| cols.clk[i] + one).collect();
 
-    // imm_0 * 16 (for rd write value)
-    let imm_0_times_16: Vec<PackedM31> = (0..simd_size).map(|i| cols.imm_0[i] * pow2_4).collect();
+    // rd value in 2x16-bit limbs:
+    // LUI writes imm << 12 to rd
+    // limb_0 (bits 0-15) = imm_0 << 12
+    // limb_1 (bits 16-31) = imm_1 + imm_2 << 8
+    let rd_limb_0: Vec<PackedM31> = (0..simd_size)
+        .map(|i| cols.imm_0[i] * pow2_12)
+        .collect();
+    let rd_limb_1: Vec<PackedM31> = (0..simd_size)
+        .map(|i| cols.imm_1[i] + cols.imm_2[i] * pow2_8)
+        .collect();
 
     // clk - rd_clk_prev (for range check)
     let clk_minus_rd_clk_prev: Vec<PackedM31> = (0..simd_size)
@@ -82,10 +91,14 @@ pub fn gen_interaction_trace(
     // LogUp entries (same order as AIR)
     // =====================================================================
 
-    // 1. program_access: -enabler * (pc, opcode_lui_id, rd_addr, imm, 0)
+    // 1. program_access: -enabler * (pc, inst_value_0, inst_value_1)
+    // Pack: value_0 = opcode_id + 256 * rd_addr, value_1 = imm
+    let inst_value_0: Vec<PackedM31> = (0..simd_size)
+        .map(|i| opcode_lui_id + pow2_8 * cols.rd_addr[i])
+        .collect();
     let program_denom = combine!(
         relations.program_access,
-        [cols.pc, &opcode_lui_id_col, cols.rd_addr, &imm, &zero_col]
+        [cols.pc, &inst_value_0, &imm]
     );
 
     // 2. registers_state: -enabler * (pc, clk)
@@ -103,22 +116,22 @@ pub fn gen_interaction_trace(
     // 3. registers_state: +enabler * (pc+4, clk+1)
     let registers_write_denom = combine!(relations.registers_state, [&pc_plus_4, &clk_plus_1]);
 
-    // 4. range_check_8_8_4: -1 * (imm_1, imm_2, imm_0)
-    let rc_8_8_4_denom = combine!(
-        relations.range_check_8_8_4,
-        [cols.imm_1, cols.imm_2, cols.imm_0]
-    );
+    // 4. range_check_16: -enabler * (rd_limb_0)
+    let rc_16_limb_0_denom = combine!(relations.range_check_16, [&rd_limb_0]);
 
-    // Pair 3+4: +enabler and -1
+    // Pair 3+4: +enabler and -enabler
     write_pair!(
         &pos_enabler,
         &registers_write_denom,
         &neg_enabler,
-        &rc_8_8_4_denom,
+        &rc_16_limb_0_denom,
         logup_gen
     );
 
-    // 5. memory_access: -enabler * (0, rd_addr, rd_clk_prev, rd_prev_0..3)
+    // 5. range_check_16: -enabler * (rd_limb_1)
+    let rc_16_limb_1_denom = combine!(relations.range_check_16, [&rd_limb_1]);
+
+    // 6. memory_access: -enabler * (0, rd_addr, rd_clk_prev, rd_prev_0, rd_prev_1)
     let mem_read_denom = combine!(
         relations.memory_access,
         [
@@ -126,40 +139,42 @@ pub fn gen_interaction_trace(
             cols.rd_addr,
             cols.rd_clk_prev,
             cols.rd_prev_0,
-            cols.rd_prev_1,
-            cols.rd_prev_2,
-            cols.rd_prev_3
+            cols.rd_prev_1
         ]
     );
 
-    // 6. memory_access: +enabler * (0, rd_addr, clk, 0, imm_0*16, imm_1, imm_2)
+    // Pair 5+6: -enabler and -enabler
+    write_pair!(
+        &neg_enabler,
+        &rc_16_limb_1_denom,
+        &neg_enabler,
+        &mem_read_denom,
+        logup_gen
+    );
+
+    // 7. memory_access: +enabler * (0, rd_addr, clk, rd_limb_0, rd_limb_1)
     let mem_write_denom = combine!(
         relations.memory_access,
         [
             &zero_col,
             cols.rd_addr,
             cols.clk,
-            &zero_col,
-            &imm_0_times_16,
-            cols.imm_1,
-            cols.imm_2
+            &rd_limb_0,
+            &rd_limb_1
         ]
     );
 
-    // Pair 5+6: -enabler and +enabler
-    write_pair!(
-        &neg_enabler,
-        &mem_read_denom,
-        &pos_enabler,
-        &mem_write_denom,
-        logup_gen
-    );
-
-    // 7. range_check_20: -1 * (clk - rd_clk_prev)
+    // 8. range_check_20: -enabler * (clk - rd_clk_prev)
     let rc_20_denom = combine!(relations.range_check_20, [&clk_minus_rd_clk_prev]);
 
-    // Leftover entry 7: -1 numerator
-    write_col!(&neg_enabler, &rc_20_denom, logup_gen);
+    // Pair 7+8: +enabler and -enabler
+    write_pair!(
+        &pos_enabler,
+        &mem_write_denom,
+        &neg_enabler,
+        &rc_20_denom,
+        logup_gen
+    );
 
     logup_gen.finalize_last()
 }
@@ -181,14 +196,30 @@ pub fn register_multiplicities(
     let enabler: Vec<PackedM31> = cols.enabler.to_vec();
 
     // Derived columns (same as gen_interaction_trace)
+    let pow2_8 = PackedM31::broadcast(BaseField::from_u32_unchecked(256));
+    let pow2_12 = PackedM31::broadcast(BaseField::from_u32_unchecked(4096));
+
+    // rd value in 2x16-bit limbs
+    let rd_limb_0: Vec<PackedM31> = (0..simd_size)
+        .map(|i| cols.imm_0[i] * pow2_12)
+        .collect();
+    let rd_limb_1: Vec<PackedM31> = (0..simd_size)
+        .map(|i| cols.imm_1[i] + cols.imm_2[i] * pow2_8)
+        .collect();
+
     let clk_minus_rd_clk_prev: Vec<PackedM31> = (0..simd_size)
         .map(|i| cols.clk[i] - cols.rd_clk_prev[i])
         .collect();
 
-    // Register range_check_8_8_4: (imm_1, imm_2, imm_0)
+    // Register range_check_16: (rd_limb_0)
     counters
-        .range_check_8_8_4
-        .register_many(&enabler, &[cols.imm_1, cols.imm_2, cols.imm_0]);
+        .range_check_16
+        .register_many(&enabler, &[&rd_limb_0]);
+
+    // Register range_check_16: (rd_limb_1)
+    counters
+        .range_check_16
+        .register_many(&enabler, &[&rd_limb_1]);
 
     // Register range_check_20: (clk - rd_clk_prev)
     counters

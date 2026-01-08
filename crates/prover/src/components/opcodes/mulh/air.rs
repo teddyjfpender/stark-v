@@ -1,4 +1,9 @@
 //! AIR component for MULH (mulh/mulhsu/mulhu) - airs.md Section 15
+//!
+//! 2x16-bit limb migration: register values use 2 limbs (_0, _1) instead of 4.
+//! For MULH, we compute a 64-bit product and return the high 32 bits.
+//! Sign extension is used for signed variants (mulh uses signed*signed,
+//! mulhsu uses signed*unsigned, mulhu uses unsigned*unsigned).
 
 use crate::add_to_relation;
 use num_traits::{One, Zero};
@@ -46,75 +51,63 @@ impl FrameworkEval for Eval {
             + cols.opcode_mulhu_flag.clone()
                 * E::F::from(BaseField::from_u32_unchecked(Opcode::Mulhu as u32));
 
-        // rd[0..3] are the low bytes (rd), rd[4..7] are the high bytes (the actual result written)
-        let rd_low = [
-            cols.rd_high_0.clone(),
-            cols.rd_high_1.clone(),
-            cols.rd_high_2.clone(),
-            cols.rd_high_3.clone(),
-        ];
-        let rd_high = [
-            cols.rd_next_0.clone(),
-            cols.rd_next_1.clone(),
-            cols.rd_next_2.clone(),
-            cols.rd_next_3.clone(),
-        ];
+        // rd_high (rd_high_0, rd_high_1) are the low 32 bits of the 64-bit product
+        // rd_next (rd_next_0, rd_next_1) are the high 32 bits (the actual result written)
+        let rd_low = [cols.rd_high_0.clone(), cols.rd_high_1.clone()];
+        let rd_high = [cols.rd_next_0.clone(), cols.rd_next_1.clone()];
 
-        // Sign-extended rs1 and rs2 (only the high bit matters for sign)
+        // Sign-extended rs1 and rs2 (only the high bit of limb 1 matters for sign)
+        // For 2x16-bit limbs, sign bit is bit 15 of limb 1
         let rs1_with_sign = [
             cols.rs1_next_0.clone(),
-            cols.rs1_next_1.clone(),
-            cols.rs1_next_2.clone(),
-            cols.rs1_next_3.clone() + cols.rs1_sign.clone() * pow2::<E>(7),
+            cols.rs1_next_1.clone() + cols.rs1_sign.clone() * pow2::<E>(15),
         ];
         let rs2_with_sign = [
             cols.rs2_next_0.clone(),
-            cols.rs2_next_1.clone(),
-            cols.rs2_next_2.clone(),
-            cols.rs2_next_3.clone() + cols.rs2_sign.clone() * pow2::<E>(7),
+            cols.rs2_next_1.clone() + cols.rs2_sign.clone() * pow2::<E>(15),
         ];
 
-        // Compute carries for 8-byte multiplication
-        let inv_two_pow_8 = BaseField::from_u32_unchecked(1 << 8).inverse();
-        let sign_ext = pow2::<E>(8) - E::F::one();
+        // Compute carries for 4x16-bit multiplication (64-bit product)
+        // Extended operands: 4 limbs each (rs1 and rs2 sign-extended to 64 bits)
+        let inv_two_pow_16 = BaseField::from_u32_unchecked(1 << 16).inverse();
+        let sign_ext = pow2::<E>(16) - E::F::one(); // 0xFFFF for sign extension
 
-        // Extended operands for 8-byte multiplication
-        let rs1_ext: [E::F; 8] = std::array::from_fn(|i| {
-            if i < 4 {
-                rs1_with_sign[i].clone()
-            } else {
-                cols.rs1_sign.clone() * sign_ext.clone()
-            }
-        });
-        let rs2_ext: [E::F; 8] = std::array::from_fn(|i| {
-            if i < 4 {
-                rs2_with_sign[i].clone()
-            } else {
-                cols.rs2_sign.clone() * sign_ext.clone()
-            }
-        });
-        let rd_full: [E::F; 8] = std::array::from_fn(|i| {
-            if i < 4 {
-                rd_low[i].clone()
-            } else {
-                rd_high[i - 4].clone()
-            }
-        });
+        // Build extended operands (4 limbs for 64-bit representation)
+        let rs1_ext: [E::F; 4] = [
+            rs1_with_sign[0].clone(),
+            rs1_with_sign[1].clone(),
+            cols.rs1_sign.clone() * sign_ext.clone(),
+            cols.rs1_sign.clone() * sign_ext.clone(),
+        ];
+        let rs2_ext: [E::F; 4] = [
+            rs2_with_sign[0].clone(),
+            rs2_with_sign[1].clone(),
+            cols.rs2_sign.clone() * sign_ext.clone(),
+            cols.rs2_sign.clone() * sign_ext.clone(),
+        ];
+        // Full 64-bit result: low 32 bits in rd_low, high 32 bits in rd_high
+        let rd_full: [E::F; 4] = [
+            rd_low[0].clone(),
+            rd_low[1].clone(),
+            rd_high[0].clone(),
+            rd_high[1].clone(),
+        ];
 
-        let mut carry: [E::F; 8] = std::array::from_fn(|_| E::F::zero());
-        for i in 0..8 {
+        // Compute carries for schoolbook multiplication
+        let mut carry: [E::F; 4] = std::array::from_fn(|_| E::F::zero());
+        for i in 0..4 {
             let prev_carry = if i == 0 {
                 E::F::zero()
             } else {
                 carry[i - 1].clone()
             };
             let mut limb_sum = prev_carry;
-            for k in 0..=i.min(7) {
-                if i - k < 8 {
+            for k in 0..=i.min(3) {
+                if i - k < 4 {
                     limb_sum += rs1_ext[k].clone() * rs2_ext[i - k].clone();
                 }
             }
-            carry[i] = (limb_sum - rd_full[i].clone()) * inv_two_pow_8;
+            carry[i] = (limb_sum - rd_full[i].clone()) * inv_two_pow_16;
         }
 
         // REG_AS = 0 for register address space
@@ -147,16 +140,20 @@ impl FrameworkEval for Eval {
         // LogUp Relations (Section 15.3 from airs.md)
         // =====================================================================
 
-        // Program access (R-type): - enabler * Program(pc, expected_opcode_id, rd_idx, rs1_idx, rs2_idx)
+        // Program access (R-type): - enabler * Program(pc, inst_value_0, inst_value_1)
+        // inst_value_0 = expected_opcode_id + 2^8 * rd_addr + 2^13 * rs1_addr
+        // inst_value_1 = rs2_addr
+        let inst_value_0 = expected_opcode_id.clone()
+            + pow2::<E>(8) * cols.rd_addr.clone()
+            + pow2::<E>(13) * cols.rs1_addr.clone();
+        let inst_value_1 = cols.rs2_addr.clone();
         add_to_relation!(
             eval,
             self.relations.program_access,
             -enabler.clone(),
             cols.pc,
-            expected_opcode_id.clone(),
-            cols.rd_addr,
-            cols.rs1_addr,
-            cols.rs2_addr
+            inst_value_0,
+            inst_value_1
         );
 
         // Register state transition
@@ -178,7 +175,7 @@ impl FrameworkEval for Eval {
         );
 
         // Read from rs1
-        // - enabler * Memory(REG_AS, rs1_idx, rs1_prev_clk, rs1[0..3])
+        // - enabler * Memory(REG_AS, rs1_idx, rs1_prev_clk, rs1_prev[0..1])
         add_to_relation!(
             eval,
             self.relations.memory_access,
@@ -187,11 +184,9 @@ impl FrameworkEval for Eval {
             cols.rs1_addr,
             cols.rs1_clk_prev,
             cols.rs1_prev_0,
-            cols.rs1_prev_1,
-            cols.rs1_prev_2,
-            cols.rs1_prev_3
+            cols.rs1_prev_1
         );
-        // + enabler * Memory(REG_AS, rs1_idx, clk, rs1[0..3])
+        // + enabler * Memory(REG_AS, rs1_idx, clk, rs1[0..1])
         add_to_relation!(
             eval,
             self.relations.memory_access,
@@ -200,9 +195,7 @@ impl FrameworkEval for Eval {
             cols.rs1_addr,
             cols.clk,
             cols.rs1_next_0,
-            cols.rs1_next_1,
-            cols.rs1_next_2,
-            cols.rs1_next_3
+            cols.rs1_next_1
         );
         // - RC_20(clk - rs1_prev_clk)
         add_to_relation!(
@@ -213,7 +206,7 @@ impl FrameworkEval for Eval {
         );
 
         // Read from rs2
-        // - enabler * Memory(REG_AS, rs2_idx, rs2_prev_clk, rs2[0..3])
+        // - enabler * Memory(REG_AS, rs2_idx, rs2_prev_clk, rs2_prev[0..1])
         add_to_relation!(
             eval,
             self.relations.memory_access,
@@ -222,11 +215,9 @@ impl FrameworkEval for Eval {
             cols.rs2_addr,
             cols.rs2_clk_prev,
             cols.rs2_prev_0,
-            cols.rs2_prev_1,
-            cols.rs2_prev_2,
-            cols.rs2_prev_3
+            cols.rs2_prev_1
         );
-        // + enabler * Memory(REG_AS, rs2_idx, clk, rs2[0..3])
+        // + enabler * Memory(REG_AS, rs2_idx, clk, rs2[0..1])
         add_to_relation!(
             eval,
             self.relations.memory_access,
@@ -235,9 +226,7 @@ impl FrameworkEval for Eval {
             cols.rs2_addr,
             cols.clk,
             cols.rs2_next_0,
-            cols.rs2_next_1,
-            cols.rs2_next_2,
-            cols.rs2_next_3
+            cols.rs2_next_1
         );
         // - RC_20(clk - rs2_prev_clk)
         add_to_relation!(
@@ -247,68 +236,60 @@ impl FrameworkEval for Eval {
             cols.clk.clone() - cols.rs2_clk_prev.clone()
         );
 
-        // Check carries: - RC_8_8(carry[i], carry[i+1]) for i in 0,2,4,6
+        // Check carries: - RC_16(carry[i]) for i in 0..4
         add_to_relation!(
             eval,
-            self.relations.range_check_8_8,
+            self.relations.range_check_16,
             -enabler.clone(),
-            carry[0].clone(),
+            carry[0].clone()
+        );
+        add_to_relation!(
+            eval,
+            self.relations.range_check_16,
+            -enabler.clone(),
             carry[1].clone()
         );
         add_to_relation!(
             eval,
-            self.relations.range_check_8_8,
+            self.relations.range_check_16,
             -enabler.clone(),
-            carry[2].clone(),
+            carry[2].clone()
+        );
+        add_to_relation!(
+            eval,
+            self.relations.range_check_16,
+            -enabler.clone(),
             carry[3].clone()
-        );
-        add_to_relation!(
-            eval,
-            self.relations.range_check_8_8,
-            -enabler.clone(),
-            carry[4].clone(),
-            carry[5].clone()
-        );
-        add_to_relation!(
-            eval,
-            self.relations.range_check_8_8,
-            -enabler.clone(),
-            carry[6].clone(),
-            carry[7].clone()
         );
 
         // Range check rd (low and high parts)
         add_to_relation!(
             eval,
-            self.relations.range_check_8_8,
+            self.relations.range_check_16,
             -enabler.clone(),
-            rd_low[0].clone(),
+            rd_low[0].clone()
+        );
+        add_to_relation!(
+            eval,
+            self.relations.range_check_16,
+            -enabler.clone(),
             rd_low[1].clone()
         );
         add_to_relation!(
             eval,
-            self.relations.range_check_8_8,
+            self.relations.range_check_16,
             -enabler.clone(),
-            rd_low[2].clone(),
-            rd_low[3].clone()
+            rd_high[0].clone()
         );
         add_to_relation!(
             eval,
-            self.relations.range_check_8_8,
+            self.relations.range_check_16,
             -enabler.clone(),
-            rd_high[0].clone(),
             rd_high[1].clone()
         );
-        add_to_relation!(
-            eval,
-            self.relations.range_check_8_8,
-            -enabler.clone(),
-            rd_high[2].clone(),
-            rd_high[3].clone()
-        );
 
-        // Write to rd (only high bytes, rd[4..7])
-        // - enabler * Memory(REG_AS, rd_idx, rd_prev_clk, rd_prev[0..3])
+        // Write to rd (only high 32 bits, rd_high)
+        // - enabler * Memory(REG_AS, rd_idx, rd_prev_clk, rd_prev[0..1])
         add_to_relation!(
             eval,
             self.relations.memory_access,
@@ -317,11 +298,9 @@ impl FrameworkEval for Eval {
             cols.rd_addr,
             cols.rd_clk_prev,
             cols.rd_prev_0,
-            cols.rd_prev_1,
-            cols.rd_prev_2,
-            cols.rd_prev_3
+            cols.rd_prev_1
         );
-        // + enabler * Memory(REG_AS, rd_idx, clk, rd[4..7])
+        // + enabler * Memory(REG_AS, rd_idx, clk, rd_high[0..1])
         add_to_relation!(
             eval,
             self.relations.memory_access,
@@ -330,9 +309,7 @@ impl FrameworkEval for Eval {
             cols.rd_addr,
             cols.clk,
             rd_high[0].clone(),
-            rd_high[1].clone(),
-            rd_high[2].clone(),
-            rd_high[3].clone()
+            rd_high[1].clone()
         );
         // - RC_20(clk - rd_prev_clk)
         add_to_relation!(

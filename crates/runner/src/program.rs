@@ -33,16 +33,18 @@ pub fn decode_program_word(addr: u32, word: u32) -> Result<[u32; 4], CommitmentE
         | Opcode::Divu
         | Opcode::Rem
         | Opcode::Remu => [opcode_id, inst.rd as u32, inst.rs1 as u32, inst.rs2 as u32],
+        // Store: r2_idx=rs2 at +256, rs1 at +8192
         Opcode::Sb | Opcode::Sh | Opcode::Sw => [
             opcode_id,
-            inst.rs1 as u32,
             inst.rs2 as u32,
+            inst.rs1 as u32,
             imm_to_felt(inst.imm),
         ],
+        // Load: r2_idx=rd at +256, rs1 at +8192
         Opcode::Lb | Opcode::Lh | Opcode::Lw | Opcode::Lbu | Opcode::Lhu => [
             opcode_id,
-            inst.rs1 as u32,
             inst.rd as u32,
+            inst.rs1 as u32,
             imm_to_felt(inst.imm),
         ],
         Opcode::Slli | Opcode::Srli | Opcode::Srai => [
@@ -65,12 +67,14 @@ pub fn decode_program_word(addr: u32, word: u32) -> Result<[u32; 4], CommitmentE
             inst.rs1 as u32,
             imm_to_felt(inst.imm),
         ],
+        // U-type: rd at +256, 0 at +8192, imm as inst_value_1
         Opcode::Lui => {
             let decoded_imm = (word >> 12) & 0xFFFFF;
-            [opcode_id, inst.rd as u32, decoded_imm, 0]
+            [opcode_id, inst.rd as u32, 0, decoded_imm]
         }
-        Opcode::Auipc => [opcode_id, inst.rd as u32, imm_to_felt(inst.imm), 0],
-        Opcode::Jal => [opcode_id, inst.rd as u32, imm_to_felt(inst.imm), 0],
+        Opcode::Auipc => [opcode_id, inst.rd as u32, 0, imm_to_felt(inst.imm)],
+        // J-type: rd at +256, 0 at +8192, imm as inst_value_1
+        Opcode::Jal => [opcode_id, inst.rd as u32, 0, imm_to_felt(inst.imm)],
         Opcode::Beq | Opcode::Bne | Opcode::Blt | Opcode::Bge | Opcode::Bltu | Opcode::Bgeu => [
             opcode_id,
             inst.rs1 as u32,
@@ -176,28 +180,33 @@ mod tests {
         let slli_vals = decode_program_word(base + 8, slli).unwrap();
         assert_eq!(slli_vals, [Opcode::Slli as u32, 1, 2, 3,]);
 
+        // Load: [opcode, rd, rs1, imm] - rd at +256, rs1 at +8192
         let lw_vals = decode_program_word(base + 12, lw).unwrap();
-        assert_eq!(lw_vals, [Opcode::Lw as u32, 5, 4, 8,]);
+        assert_eq!(lw_vals, [Opcode::Lw as u32, 4, 5, 8,]);
 
+        // Store: [opcode, rs2, rs1, imm] - rs2 at +256, rs1 at +8192
         let sw_vals = decode_program_word(base + 16, sw).unwrap();
-        assert_eq!(sw_vals, [Opcode::Sw as u32, 5, 4, 12,]);
+        assert_eq!(sw_vals, [Opcode::Sw as u32, 4, 5, 12,]);
 
+        // Lui: [opcode, rd, 0, imm] - rd at +256, 0 at +8192, imm as value_1
         let lui_vals = decode_program_word(base + 20, lui).unwrap();
-        assert_eq!(lui_vals, [Opcode::Lui as u32, 7, 0xABCDE, 0,]);
+        assert_eq!(lui_vals, [Opcode::Lui as u32, 7, 0, 0xABCDE,]);
 
+        // Auipc: [opcode, rd, 0, imm]
         let auipc_vals = decode_program_word(base + 24, auipc).unwrap();
         assert_eq!(
             auipc_vals,
             [
                 Opcode::Auipc as u32,
                 8,
-                imm_to_felt((auipc & 0xFFFFF000) as i32),
                 0,
+                imm_to_felt((auipc & 0xFFFFF000) as i32),
             ]
         );
 
+        // Jal: [opcode, rd, 0, imm]
         let jal_vals = decode_program_word(base + 28, jal).unwrap();
-        assert_eq!(jal_vals, [Opcode::Jal as u32, 1, imm_to_felt(16), 0,]);
+        assert_eq!(jal_vals, [Opcode::Jal as u32, 1, 0, imm_to_felt(16),]);
 
         let beq_vals = decode_program_word(base + 32, beq).unwrap();
         assert_eq!(beq_vals, [Opcode::Beq as u32, 1, 2, imm_to_felt(8),]);

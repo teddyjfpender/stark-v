@@ -62,16 +62,15 @@ pub fn gen_interaction_trace(
     // LogUp entries (same order as AIR)
     // =====================================================================
 
-    // 1. program_access: -enabler * (pc, opcode_jal_id, rd_addr, imm_felt, 0)
+    // 1. program_access: -enabler * (pc, inst_value_0, inst_value_1)
+    // Pack: value_0 = opcode_id + 256 * rd_addr, value_1 = imm_felt
+    let pow2_8 = PackedM31::broadcast(BaseField::from_u32_unchecked(256));
+    let inst_value_0: Vec<PackedM31> = (0..simd_size)
+        .map(|i| opcode_jal_id + pow2_8 * cols.rd_addr[i])
+        .collect();
     let program_denom = combine!(
         relations.program_access,
-        [
-            cols.pc,
-            &opcode_id_col,
-            cols.rd_addr,
-            cols.imm_felt,
-            &zero_col
-        ]
+        [cols.pc, &inst_value_0, cols.imm_felt]
     );
 
     // 2. registers_state: -enabler * (pc, clk)
@@ -88,21 +87,21 @@ pub fn gen_interaction_trace(
     // 3. registers_state: +enabler * (pc + imm_felt, clk + 1)
     let registers_write_denom = combine!(relations.registers_state, [&pc_plus_imm, &clk_plus_1]);
 
-    // 4. range_check_8_8: -1 * (rd_next_1, rd_next_2)
-    let rc_8_8_denom = combine!(relations.range_check_8_8, [cols.rd_next_1, cols.rd_next_2]);
+    // 4. range_check_16: -1 * (rd_next_0)
+    let rc_16_0_denom = combine!(relations.range_check_16, [cols.rd_next_0]);
 
     write_pair!(
         &pos_enabler,
         &registers_write_denom,
         &neg_enabler,
-        &rc_8_8_denom,
+        &rc_16_0_denom,
         logup_gen
     );
 
-    // 5. range_check_m31: -1 * (rd_next_0, rd_next_3)
-    let rc_m31_denom = combine!(relations.range_check_m31, [cols.rd_next_0, cols.rd_next_3]);
+    // 5. range_check_16: -1 * (rd_next_1)
+    let rc_16_1_denom = combine!(relations.range_check_16, [cols.rd_next_1]);
 
-    // 6. memory_access: -enabler * (0, rd_addr, rd_clk_prev, rd_prev_0..3)
+    // 6. memory_access: -enabler * (0, rd_addr, rd_clk_prev, rd_prev_0..1)
     let mem_read_denom = combine!(
         relations.memory_access,
         [
@@ -110,21 +109,19 @@ pub fn gen_interaction_trace(
             cols.rd_addr,
             cols.rd_clk_prev,
             cols.rd_prev_0,
-            cols.rd_prev_1,
-            cols.rd_prev_2,
-            cols.rd_prev_3
+            cols.rd_prev_1
         ]
     );
 
     write_pair!(
         &neg_enabler,
-        &rc_m31_denom,
+        &rc_16_1_denom,
         &neg_enabler,
         &mem_read_denom,
         logup_gen
     );
 
-    // 7. memory_access: +enabler * (0, rd_addr, clk, rd_next_0..3)
+    // 7. memory_access: +enabler * (0, rd_addr, clk, rd_next_0..1)
     let mem_write_denom = combine!(
         relations.memory_access,
         [
@@ -132,9 +129,7 @@ pub fn gen_interaction_trace(
             cols.rd_addr,
             cols.clk,
             cols.rd_next_0,
-            cols.rd_next_1,
-            cols.rd_next_2,
-            cols.rd_next_3
+            cols.rd_next_1
         ]
     );
 
@@ -173,15 +168,15 @@ pub fn register_multiplicities(
         .map(|i| cols.clk[i] - cols.rd_clk_prev[i])
         .collect();
 
-    // Register range_check_8_8: (rd_next_1, rd_next_2)
+    // Register range_check_16: (rd_next_0)
     counters
-        .range_check_8_8
-        .register_many(&enabler, &[cols.rd_next_1, cols.rd_next_2]);
+        .range_check_16
+        .register_many(&enabler, &[cols.rd_next_0]);
 
-    // Register range_check_m31: (rd_next_0, rd_next_3)
+    // Register range_check_16: (rd_next_1)
     counters
-        .range_check_m31
-        .register_many(&enabler, &[cols.rd_next_0, cols.rd_next_3]);
+        .range_check_16
+        .register_many(&enabler, &[cols.rd_next_1]);
 
     // Register range_check_20: (clk - rd_clk_prev) with multiplicity 1
     counters

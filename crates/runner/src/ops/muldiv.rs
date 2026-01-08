@@ -204,7 +204,10 @@ fn compute_div_witness(rs1_val: u32, rs2_val: u32, is_signed: bool) -> DivWitnes
         ([0u32; 4], 0)
     };
 
-    let c_sum: u32 = c_limbs.iter().sum();
+    // c_sum is the sum of 2x16-bit limbs (c[0] + c[1]) to match AIR
+    let c_16bit_0 = (rs2_val & 0xFFFF) as u32;
+    let c_16bit_1 = ((rs2_val >> 16) & 0xFFFF) as u32;
+    let c_sum: u32 = c_16bit_0 + c_16bit_1;
     let c_sum_inv = if c_sum == 0 { 0 } else { m31_inverse(c_sum) };
 
     let r_sum: u32 = r_limbs.iter().sum();
