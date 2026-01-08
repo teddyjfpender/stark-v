@@ -352,13 +352,23 @@ macro_rules! relations {
         }
 
         /// Preprocessed trace containing all constant lookup tables.
+        ///
+        /// This struct is expensive to generate (~3M rows), so it uses lazy static
+        /// initialization via [`PreProcessedTrace::get()`] to cache and reuse the
+        /// generated tables across multiple proofs.
         pub struct PreProcessedTrace {
             pub trace: ColumnVec<CircleEvaluation<SimdBackend, BaseField, BitReversedOrder>>,
             pub ids: Vec<PreProcessedColumnId>,
         }
 
+        /// Cached preprocessed trace - generated once and reused across all proofs.
+        static CACHED_PREPROCESSED_TRACE: once_cell::sync::Lazy<PreProcessedTrace> =
+            once_cell::sync::Lazy::new(|| PreProcessedTrace::generate());
+
         impl PreProcessedTrace {
-            pub fn new() -> Self {
+            /// Generate preprocessed trace from scratch.
+            /// This is expensive (~3M rows) - prefer using [`Self::get()`] for caching.
+            fn generate() -> Self {
                 let mut trace = vec![];
                 let mut ids = vec![];
 
@@ -368,6 +378,22 @@ macro_rules! relations {
                 )*
 
                 Self { trace, ids }
+            }
+
+            /// Create a new preprocessed trace (generates from scratch).
+            ///
+            /// **Deprecated**: Prefer using [`Self::get()`] which returns a cached
+            /// reference, avoiding regeneration of ~3M rows on every call.
+            pub fn new() -> Self {
+                Self::generate()
+            }
+
+            /// Get a reference to the cached preprocessed trace.
+            ///
+            /// This is the preferred method - the trace is generated once on first
+            /// access and then reused for all subsequent proofs.
+            pub fn get() -> &'static Self {
+                &CACHED_PREPROCESSED_TRACE
             }
         }
 
@@ -506,6 +532,14 @@ macro_rules! opcode_components {
                 columns
             }
 
+            /// Iterate over all columns without cloning.
+            pub fn columns_iter(&self) -> impl Iterator<Item = &CircleEvaluation<SimdBackend, BaseField, BitReversedOrder>> {
+                std::iter::empty()
+                $(
+                    .chain(self.$opcode.iter())
+                )*
+            }
+
             /// Print all component tables for debugging.
             /// This is equivalent to `tracer.print_tables(max_rows, max_cols)`.
             pub fn print_tables(&self, max_rows: Option<usize>, max_cols: Option<usize>) {
@@ -624,6 +658,60 @@ macro_rules! opcode_components {
 
         /// Generate all interaction traces.
         /// Returns interaction trace columns and claimed sums for all components.
+        #[cfg(feature = "parallel")]
+        pub fn gen_interaction_trace(
+            traces: &Traces,
+            relations: &$crate::relations::Relations,
+        ) -> (
+            ColumnVec<CircleEvaluation<SimdBackend, BaseField, BitReversedOrder>>,
+            ClaimedSum,
+        ) {
+            use rayon::prelude::*;
+
+            // Collect all opcode trace generation closures as boxed trait objects
+            let generators: Vec<Box<dyn Fn() -> (
+                ColumnVec<CircleEvaluation<SimdBackend, BaseField, BitReversedOrder>>,
+                QM31
+            ) + Sync>> = vec![
+                $(
+                    Box::new(|| $opcode::witness::gen_interaction_trace(
+                        traces.$opcode.as_slice(),
+                        relations,
+                    )),
+                )*
+            ];
+
+            // Run all generators in parallel
+            let results: Vec<_> = generators
+                .into_par_iter()
+                .map(|generator| generator())
+                .collect();
+
+            // Unpack results in order
+            let mut results_iter = results.into_iter();
+            $(
+                let (cols, ${concat($opcode, _claimed)}) = results_iter.next().unwrap();
+                let ${concat($opcode, _cols)} = cols;
+            )*
+
+            // Combine all columns in order
+            let mut all_columns = vec![];
+            $(
+                all_columns.extend(${concat($opcode, _cols)});
+            )*
+
+            let claimed_sum = ClaimedSum {
+                $(
+                    $opcode: ${concat($opcode, _claimed)},
+                )*
+            };
+
+            (all_columns, claimed_sum)
+        }
+
+        /// Generate all interaction traces.
+        /// Returns interaction trace columns and claimed sums for all components.
+        #[cfg(not(feature = "parallel"))]
         pub fn gen_interaction_trace(
             traces: &Traces,
             relations: &$crate::relations::Relations,
@@ -674,13 +762,27 @@ macro_rules! opcode_components {
             }
 
             /// Get all components as trait objects for proving.
-            pub fn provers(&self) -> Vec<&dyn stwo::prover::ComponentProver<SimdBackend>> {
-                vec![ $(&self.$opcode,)* ]
+            /// Only includes components with non-zero log_size in the claim.
+            pub fn provers(&self, claim: &Claim) -> Vec<&dyn stwo::prover::ComponentProver<SimdBackend>> {
+                let mut result = vec![];
+                $(
+                    if claim.$opcode > 0 {
+                        result.push(&self.$opcode as &dyn stwo::prover::ComponentProver<SimdBackend>);
+                    }
+                )*
+                result
             }
 
             /// Get all components as trait objects for verification.
-            pub fn verifiers(&self) -> Vec<&dyn stwo::core::air::Component> {
-                vec![ $( &self.$opcode as &dyn stwo::core::air::Component, )* ]
+            /// Only includes components with non-zero log_size in the claim.
+            pub fn verifiers(&self, claim: &Claim) -> Vec<&dyn stwo::core::air::Component> {
+                let mut result = vec![];
+                $(
+                    if claim.$opcode > 0 {
+                        result.push(&self.$opcode as &dyn stwo::core::air::Component);
+                    }
+                )*
+                result
             }
 
             /// Collect relation tracker entries from all components.
@@ -959,6 +1061,14 @@ macro_rules! preprocessed_components {
                 columns
             }
 
+            /// Iterate over all columns without cloning.
+            pub fn columns_iter(&self) -> impl Iterator<Item = &CircleEvaluation<SimdBackend, BaseField, BitReversedOrder>> {
+                std::iter::empty()
+                $(
+                    .chain(self.$table.iter())
+                )*
+            }
+
             /// Print all preprocessed tables for debugging.
             pub fn print_tables(&self, max_rows: Option<usize>, max_cols: Option<usize>) {
                 use debug_utils::ToTable;
@@ -1053,6 +1163,59 @@ macro_rules! preprocessed_components {
         }
 
         /// Generate all interaction traces for preprocessed components.
+        #[cfg(feature = "parallel")]
+        pub fn gen_interaction_trace(
+            traces: &Traces,
+            relations: &$crate::relations::Relations,
+        ) -> (
+            ColumnVec<CircleEvaluation<SimdBackend, BaseField, BitReversedOrder>>,
+            ClaimedSum,
+        ) {
+            use rayon::prelude::*;
+
+            // Collect all preprocessed trace generation closures as boxed trait objects
+            let generators: Vec<Box<dyn Fn() -> (
+                ColumnVec<CircleEvaluation<SimdBackend, BaseField, BitReversedOrder>>,
+                QM31
+            ) + Sync>> = vec![
+                $(
+                    Box::new(|| $table::witness::gen_interaction_trace(
+                        &traces.$table,
+                        relations,
+                    )),
+                )*
+            ];
+
+            // Run all generators in parallel
+            let results: Vec<_> = generators
+                .into_par_iter()
+                .map(|generator| generator())
+                .collect();
+
+            // Unpack results in order
+            let mut results_iter = results.into_iter();
+            $(
+                let (cols, ${concat($table, _claimed)}) = results_iter.next().unwrap();
+                let ${concat($table, _cols)} = cols;
+            )*
+
+            // Combine all columns in order
+            let mut all_columns = vec![];
+            $(
+                all_columns.extend(${concat($table, _cols)});
+            )*
+
+            let claimed_sum = ClaimedSum {
+                $(
+                    $table: ${concat($table, _claimed)},
+                )*
+            };
+
+            (all_columns, claimed_sum)
+        }
+
+        /// Generate all interaction traces for preprocessed components.
+        #[cfg(not(feature = "parallel"))]
         pub fn gen_interaction_trace(
             traces: &Traces,
             relations: &$crate::relations::Relations,

@@ -22,8 +22,8 @@ pub fn verify_rv32im(
     // Public data.
     proof.public_data.mix_into(channel);
 
-    // Preprocessed trace.
-    let preprocessed_trace = PreProcessedTrace::new();
+    // Preprocessed trace (uses cached version to avoid regeneration).
+    let preprocessed_trace = PreProcessedTrace::get();
     let preprocessed_log_sizes: Vec<u32> = preprocessed_trace
         .trace
         .iter()
@@ -85,7 +85,7 @@ pub fn verify_rv32im(
     );
 
     verify(
-        &components.verifiers(),
+        &components.verifiers(&proof.claim),
         channel,
         &mut commitment_scheme,
         proof.stark_proof,

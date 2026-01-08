@@ -60,13 +60,14 @@ pub fn prove_rv32im(
     public_data.mix_into(channel);
 
     // 5. Preprocessed trace (constant lookup tables - fixed size, independent of execution)
+    // Uses cached trace to avoid regenerating ~3M rows on every proof
     let span = span!(Level::INFO, "Preprocessed trace").entered();
-    let preprocessed_trace = PreProcessedTrace::new();
+    let preprocessed_trace = PreProcessedTrace::get();
     let preprocessed_ids = preprocessed_trace.ids.clone();
     info!("Preprocessed trace ids len: {}", preprocessed_ids.len());
 
     let mut tree_builder = commitment_scheme.tree_builder();
-    tree_builder.extend_evals(preprocessed_trace.trace);
+    tree_builder.extend_evals(preprocessed_trace.trace.clone());
     tree_builder.commit(channel);
     span.exit();
 
@@ -138,7 +139,6 @@ pub fn prove_rv32im(
         let total_sum = interaction_claim.claimed_sum.total() + public_logup_sum;
         info!("Claimed sum: {total_sum:?}");
         if !total_sum.is_zero() {
-            let preprocessed_trace = PreProcessedTrace::new();
             info!(
                 "Relation summary: {:?}",
                 components.track_relations(&preprocessed_trace.trace, &traces)
@@ -150,7 +150,7 @@ pub fn prove_rv32im(
     // 13. Generate proof
     let span = span!(Level::INFO, "Prove").entered();
     let proof =
-        prove(&components.provers(), channel, commitment_scheme).expect("Proof generation failed");
+        prove(&components.provers(&claim), channel, commitment_scheme).expect("Proof generation failed");
     span.exit();
 
     Proof {

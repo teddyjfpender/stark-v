@@ -1188,6 +1188,7 @@ dependencies = [
  "itertools 0.13.0",
  "mimalloc",
  "num-traits",
+ "once_cell",
  "paste",
  "peak_alloc",
  "postcard",

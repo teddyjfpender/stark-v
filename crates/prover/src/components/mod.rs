@@ -80,6 +80,15 @@ impl Traces {
     }
 
     /// Clone all columns into a flattened vec (for commitment).
+    ///
+    /// NOTE: This clone is necessary due to the Fiat-Shamir protocol structure:
+    /// 1. Main trace columns must be committed first
+    /// 2. Lookup relations are derived from channel randomness AFTER commitment
+    /// 3. Interaction trace generation needs read access to main trace data
+    ///
+    /// Since `extend_evals` consumes the columns for interpolation, and we need
+    /// the data again for `gen_interaction_trace`, we must clone here.
+    /// A zero-copy alternative would require Arc/Rc in stwo's BaseColumn type.
     pub fn columns_cloned(
         &self,
     ) -> ColumnVec<CircleEvaluation<SimdBackend, BaseField, BitReversedOrder>> {
@@ -92,6 +101,42 @@ impl Traces {
         columns.extend(self.reg_clock_update.clone());
         columns.extend(self.preprocessed.columns_cloned());
         columns
+    }
+
+    /// Consume self and return all columns flattened (for commitment).
+    ///
+    /// Use this instead of `columns_cloned()` when the trace data is no longer
+    /// needed after commitment. This avoids a full clone of all column data.
+    pub fn into_columns(
+        self,
+    ) -> ColumnVec<CircleEvaluation<SimdBackend, BaseField, BitReversedOrder>> {
+        let mut columns = self.opcodes.into_columns();
+        columns.extend(self.program);
+        columns.extend(self.memory);
+        columns.extend(self.merkle);
+        columns.extend(self.poseidon2);
+        columns.extend(self.mem_clock_update);
+        columns.extend(self.reg_clock_update);
+        columns.extend(self.preprocessed.into_columns());
+        columns
+    }
+
+    /// Iterate over all columns without cloning.
+    ///
+    /// Useful for operations that only need read access to column data,
+    /// like converting to CPU format for relation tracking.
+    pub fn columns_iter(
+        &self,
+    ) -> impl Iterator<Item = &CircleEvaluation<SimdBackend, BaseField, BitReversedOrder>> {
+        self.opcodes
+            .columns_iter()
+            .chain(self.program.iter())
+            .chain(self.memory.iter())
+            .chain(self.merkle.iter())
+            .chain(self.poseidon2.iter())
+            .chain(self.mem_clock_update.iter())
+            .chain(self.reg_clock_update.iter())
+            .chain(self.preprocessed.columns_iter())
     }
 }
 
@@ -360,8 +405,9 @@ impl Components {
     }
 
     /// Get all components as trait objects for proving.
-    pub fn provers(&self) -> Vec<&dyn stwo::prover::ComponentProver<SimdBackend>> {
-        let mut provers = self.opcodes.provers();
+    /// Only includes components with non-zero log_size in the claim.
+    pub fn provers(&self, claim: &Claim) -> Vec<&dyn stwo::prover::ComponentProver<SimdBackend>> {
+        let mut provers = self.opcodes.provers(&claim.opcodes);
         provers.push(&self.program);
         provers.push(&self.memory);
         provers.push(&self.merkle);
@@ -373,8 +419,9 @@ impl Components {
     }
 
     /// Get all components as trait objects for verification.
-    pub fn verifiers(&self) -> Vec<&dyn Component> {
-        let mut verifiers = self.opcodes.verifiers();
+    /// Only includes components with non-zero log_size in the claim.
+    pub fn verifiers(&self, claim: &Claim) -> Vec<&dyn Component> {
+        let mut verifiers = self.opcodes.verifiers(&claim.opcodes);
         verifiers.push(&self.program);
         verifiers.push(&self.memory);
         verifiers.push(&self.merkle);
@@ -425,13 +472,16 @@ impl Components {
         traces: &Traces,
     ) -> RelationSummary {
         // Use the original (non-extended) traces to avoid mismatches from PCS blowup.
+        // Note: We use columns_iter() instead of columns_cloned() to avoid an
+        // unnecessary full clone - we only need read access to convert to CPU format.
         let preprocessed_cpu: Vec<Vec<BaseField>> = preprocessed_trace
             .iter()
             .map(|col| col.values.to_cpu())
             .collect();
-        let main_columns = traces.columns_cloned();
-        let main_cpu: Vec<Vec<BaseField>> =
-            main_columns.iter().map(|col| col.values.to_cpu()).collect();
+        let main_cpu: Vec<Vec<BaseField>> = traces
+            .columns_iter()
+            .map(|col| col.values.to_cpu())
+            .collect();
 
         let cpu_trace = TreeVec::new(vec![preprocessed_cpu, main_cpu]);
         let trace_refs = TreeVec::new(cpu_trace.iter().map(|tree| tree.iter().collect()).collect());
@@ -541,6 +591,104 @@ pub fn gen_trace(mut tracer: runner::trace::Tracer) -> Traces {
 }
 
 /// Generate all interaction traces (opcodes + preprocessed).
+#[cfg(feature = "parallel")]
+pub fn gen_interaction_trace(
+    traces: &Traces,
+    relations: &Relations,
+) -> (
+    ColumnVec<CircleEvaluation<SimdBackend, BaseField, BitReversedOrder>>,
+    ClaimedSum,
+) {
+    // Generate all component interaction traces in parallel using rayon::join tree
+    let results = rayon::join(
+        || {
+            rayon::join(
+                || opcodes::gen_interaction_trace(&traces.opcodes, relations),
+                || {
+                    rayon::join(
+                        || program::witness::gen_interaction_trace(&traces.program, relations),
+                        || memory::witness::gen_interaction_trace(&traces.memory, relations),
+                    )
+                },
+            )
+        },
+        || {
+            rayon::join(
+                || {
+                    rayon::join(
+                        || merkle::witness::gen_interaction_trace(&traces.merkle, relations),
+                        || poseidon2::witness::gen_interaction_trace(&traces.poseidon2, relations),
+                    )
+                },
+                || {
+                    rayon::join(
+                        || {
+                            mem_clock_update::witness::gen_interaction_trace(
+                                &traces.mem_clock_update,
+                                relations,
+                            )
+                        },
+                        || {
+                            rayon::join(
+                                || {
+                                    reg_clock_update::witness::gen_interaction_trace(
+                                        &traces.reg_clock_update,
+                                        relations,
+                                    )
+                                },
+                                || {
+                                    preprocessed::gen_interaction_trace(
+                                        &traces.preprocessed,
+                                        relations,
+                                    )
+                                },
+                            )
+                        },
+                    )
+                },
+            )
+        },
+    );
+
+    // Unpack nested results from rayon::join tree
+    let ((opcodes_result, (program_result, memory_result)), (
+        (merkle_result, poseidon2_result),
+        (mem_clock_update_result, (reg_clock_update_result, preprocessed_result)),
+    )) = results;
+
+    let (mut all_columns, opcodes_claimed) = opcodes_result;
+    let (program_columns, program_claimed) = program_result;
+    let (memory_columns, memory_claimed) = memory_result;
+    let (merkle_columns, merkle_claimed) = merkle_result;
+    let (poseidon2_columns, poseidon2_claimed) = poseidon2_result;
+    let (mem_clock_update_columns, mem_clock_update_claimed) = mem_clock_update_result;
+    let (reg_clock_update_columns, reg_clock_update_claimed) = reg_clock_update_result;
+    let (preprocessed_columns, preprocessed_claimed) = preprocessed_result;
+
+    all_columns.extend(program_columns);
+    all_columns.extend(memory_columns);
+    all_columns.extend(merkle_columns);
+    all_columns.extend(poseidon2_columns);
+    all_columns.extend(mem_clock_update_columns);
+    all_columns.extend(reg_clock_update_columns);
+    all_columns.extend(preprocessed_columns);
+
+    let claimed_sum = ClaimedSum {
+        opcodes: opcodes_claimed,
+        program: program_claimed,
+        memory: memory_claimed,
+        merkle: merkle_claimed,
+        poseidon2: poseidon2_claimed,
+        mem_clock_update: mem_clock_update_claimed,
+        reg_clock_update: reg_clock_update_claimed,
+        preprocessed: preprocessed_claimed,
+    };
+
+    (all_columns, claimed_sum)
+}
+
+/// Generate all interaction traces (opcodes + preprocessed).
+#[cfg(not(feature = "parallel"))]
 pub fn gen_interaction_trace(
     traces: &Traces,
     relations: &Relations,
