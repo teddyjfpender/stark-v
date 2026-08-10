@@ -53,3 +53,6 @@ jobs:
 
       - name: Run tests (release)
         run: cargo test --release
+
+      - name: Verify generated AOT artifacts
+        run: cargo xtask aot verify --release

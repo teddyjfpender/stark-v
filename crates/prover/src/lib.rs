@@ -76,7 +76,28 @@ pub mod recursion;
 pub mod relations;
 pub mod verifier;
 
+#[cfg(all(feature = "metal", target_os = "macos"))]
+mod riscv_composition_stage;
+
+#[cfg(any(test, all(feature = "metal", target_os = "macos")))]
+mod aot_dag;
+#[cfg(test)]
+mod aot_msl;
 mod backend_bridge;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+pub mod composition_aot_metal;
+#[cfg(test)]
+mod composition_csp_aot_codegen;
+#[cfg(any(test, all(feature = "metal", target_os = "macos")))]
+#[allow(dead_code)]
+#[path = "../generated/composition-csp-manifest.rs"]
+mod composition_csp_aot_manifest;
+#[cfg(any(test, all(feature = "metal", target_os = "macos")))]
+#[cfg_attr(not(all(feature = "metal", target_os = "macos")), allow(dead_code))]
+mod composition_csp_aot_schema;
+#[cfg(any(test, all(feature = "metal", target_os = "macos")))]
+#[cfg_attr(not(all(feature = "metal", target_os = "macos")), allow(dead_code))]
+mod composition_schedule;
 
 pub use backend_selection::{
     ActualProverBackend, BackendReport, BackendSelectionError, ProveOutcome, ProverBackend,

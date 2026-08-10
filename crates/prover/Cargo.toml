@@ -23,6 +23,7 @@ postcard = { workspace = true, features = ["alloc"] }
 itertools.workspace = true
 test-log.workspace = true
 rayon.workspace = true
+sha2 = { version = "0.10", default-features = false }
 tikv-jemallocator = { workspace = true, optional = true }
 peak_alloc = { workspace = true, optional = true }
 smalloc = { workspace = true, optional = true }
@@ -33,12 +34,14 @@ ctor = { workspace = true, optional = true }
 divan.workspace = true
 test-log.workspace = true
 postcard.workspace = true
-sha2 = { version = "0.10", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+metal = { version = "0.33", optional = true }
 
 [features]
 slow-tests = []
-parallel = ["stwo/parallel"]
-metal = ["stwo/metal", "stwo-constraint-framework/metal"]
+parallel = ["stwo/parallel", "stwo-constraint-framework/parallel"]
+metal = ["stwo/metal", "stwo-constraint-framework/metal", "dep:metal"]
 track-relations = []
 default = []
 peak-alloc = ["dep:peak_alloc"]
