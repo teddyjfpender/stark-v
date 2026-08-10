@@ -4,11 +4,32 @@ use std::process::Command;
 
 fn main() {
     const CSP_COMPOSITION_SOURCE: &str = "generated/composition-csp/composition_csp_aot.metal";
+    const LOOKUP_INTERACTION_SOURCE: &str =
+        "generated/interaction-lookup/lookup_interaction_aot.metal";
+    const RESIDENT_INTERACTION_SOURCE: &str =
+        "generated/interaction-hot10/resident_interaction_aot.metal";
+    println!("cargo:rerun-if-changed=src/lookup_interaction_aot_core.metal");
     for entry in std::fs::read_dir("generated/composition-csp")
         .expect("generated CSP composition sources are present")
     {
         let path = entry
             .expect("generated CSP source entry is readable")
+            .path();
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
+    for entry in std::fs::read_dir("generated/interaction-hot10")
+        .expect("generated resident interaction sources are present")
+    {
+        let path = entry
+            .expect("generated resident interaction source entry is readable")
+            .path();
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
+    for entry in std::fs::read_dir("generated/interaction-lookup")
+        .expect("generated lookup interaction sources are present")
+    {
+        let path = entry
+            .expect("generated lookup interaction source entry is readable")
             .path();
         println!("cargo:rerun-if-changed={}", path.display());
     }
@@ -22,6 +43,16 @@ fn main() {
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
     compile_metallib(CSP_COMPOSITION_SOURCE, "composition_csp_aot", &out_dir);
+    compile_metallib(
+        LOOKUP_INTERACTION_SOURCE,
+        "lookup_interaction_aot",
+        &out_dir,
+    );
+    compile_metallib(
+        RESIDENT_INTERACTION_SOURCE,
+        "resident_interaction_aot",
+        &out_dir,
+    );
 }
 
 fn compile_metallib(source: &str, name: &str, out_dir: &Path) {
