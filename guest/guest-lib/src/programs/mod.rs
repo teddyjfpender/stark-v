@@ -7,6 +7,9 @@ pub mod factorial;
 pub mod fib;
 pub mod heap_vec;
 pub mod keccak;
+#[cfg(any(target_arch = "riscv32", test))]
+#[path = "keccak/rv32.rs"]
+pub(crate) mod keccak_rv32;
 pub mod load_merge;
 pub mod memory;
 pub mod muldiv;

@@ -66,6 +66,38 @@ pub unsafe fn read_input_bytes_at(offset: usize, buf: &mut [u8]) -> usize {
     }
 }
 
+/// Borrow bytes directly from the immutable zkVM input region.
+///
+/// The returned slice is bounded by both `len` and the linker-defined input
+/// capacity. An offset at or beyond the end of the region returns an empty
+/// slice. This has the same capacity-clamping behavior as
+/// [`read_input_bytes_at`], without copying the input into guest memory.
+/// For a valid proof, the public input must supply every returned byte; in
+/// particular, a length-prefixed caller must provide at least
+/// `min(declared_len, input_capacity - offset)` payload bytes.
+///
+/// # Safety
+/// Only call this from a zkVM guest whose linker script defines
+/// `__input_start` and `__input_end`. The caller must not write to the returned
+/// range, or create a mutable reference to it, while the slice is live. The
+/// runner initializes the input region before execution and does not mutate it
+/// while the guest runs. Reading default-zero bytes beyond the supplied public
+/// input is executable in the VM but cannot produce a valid proof.
+pub unsafe fn input_bytes_at(offset: usize, len: usize) -> &'static [u8] {
+    unsafe {
+        let start = core::ptr::addr_of!(__input_start) as usize;
+        let end = core::ptr::addr_of!(__input_end) as usize;
+        let input_size = end.saturating_sub(start);
+        if offset >= input_size {
+            return &[];
+        }
+
+        let available = input_size - offset;
+        let bounded_len = len.min(available);
+        core::slice::from_raw_parts((start + offset) as *const u8, bounded_len)
+    }
+}
+
 /// Write output bytes to the output buffer and set the length.
 ///
 /// # Safety

@@ -1,6 +1,7 @@
 //! Keccak-256 hash computation example.
 
 use serde::{Deserialize, Serialize};
+#[cfg(not(target_arch = "riscv32"))]
 use sha3::{Digest, Keccak256};
 
 /// Result of Keccak-256 computation.
@@ -12,9 +13,16 @@ pub struct KeccakResult {
 
 /// Compute Keccak-256 hash of input bytes returning a result struct.
 pub fn keccak256(input: &[u8]) -> KeccakResult {
+    #[cfg(target_arch = "riscv32")]
+    let hash = super::keccak_rv32::keccak256(input);
+
+    #[cfg(not(target_arch = "riscv32"))]
     let mut hasher = Keccak256::new();
+    #[cfg(not(target_arch = "riscv32"))]
     hasher.update(input);
+    #[cfg(not(target_arch = "riscv32"))]
     let hash: [u8; 32] = hasher.finalize().into();
+
     KeccakResult {
         input_len: input.len() as u32,
         hash,
