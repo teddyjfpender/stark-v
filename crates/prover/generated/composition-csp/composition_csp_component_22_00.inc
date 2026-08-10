@@ -1,0 +1,34 @@
+// @generated; typed DAG statements.
+    // b0 is the formal column_size; only its pinned inverse may be consumed.
+    uint b1 = base_params[22u];
+    uint b2 = 0u;
+    uint b3 = load_trace(sources, source_start + 1u, eval_row, trace_log, eval_log, 0);
+    uint b4 = load_trace(sources, source_start + 0u, eval_row, trace_log, eval_log, 0);
+    uint b5 = load_trace(sources, source_start + 2u, eval_row, trace_log, eval_log, -1);
+    uint b6 = load_trace(sources, source_start + 2u, eval_row, trace_log, eval_log, 0);
+    uint b7 = load_trace(sources, source_start + 3u, eval_row, trace_log, eval_log, -1);
+    uint b8 = load_trace(sources, source_start + 3u, eval_row, trace_log, eval_log, 0);
+    uint b9 = load_trace(sources, source_start + 4u, eval_row, trace_log, eval_log, -1);
+    uint b10 = load_trace(sources, source_start + 4u, eval_row, trace_log, eval_log, 0);
+    uint b11 = load_trace(sources, source_start + 5u, eval_row, trace_log, eval_log, -1);
+    uint b12 = load_trace(sources, source_start + 5u, eval_row, trace_log, eval_log, 0);
+    QM31v q0 = load_qm31(secure_params, 114u);
+    QM31v q1 = qm31_from_coords(b1, b2, b2, b2);
+    QM31v q2 = qm31_mul(q0, q1);
+    QM31v q3 = qm31_from_coords(b3, b2, b2, b2);
+    QM31v q4 = qm31_sub(QM31_ZERO, q3);
+    QM31v q5 = qm31_from_coords(b4, b2, b2, b2);
+    QM31v q6 = qm31_from_coords(1u, 0u, 0u, 0u);
+    QM31v q7 = qm31_mul(q6, q5);
+    QM31v q8 = qm31_from_coords(0u, 0u, 0u, 0u);
+    QM31v q9 = qm31_add(q8, q7);
+    QM31v q10 = load_qm31(secure_params, 78u);
+    QM31v q11 = qm31_sub(q9, q10);
+    QM31v q12 = qm31_from_coords(b5, b7, b9, b11);
+    QM31v q13 = qm31_from_coords(b6, b8, b10, b12);
+    QM31v q14 = qm31_sub(q13, q12);
+    QM31v q15 = qm31_sub(q14, q8);
+    QM31v q16 = qm31_add(q15, q2);
+    QM31v q17 = qm31_mul(q16, q11);
+    QM31v q18 = qm31_sub(q17, q4);
+    component_acc = qm31_add(component_acc, qm31_mul(load_qm31(weights, 920u), q18));
