@@ -1,5 +1,9 @@
 //! Main proving function for RV32IM execution traces.
 
+mod interaction_overrides;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+mod resident_interaction;
+
 #[cfg(feature = "track-relations")]
 use crate::relations::PreProcessedTrace;
 #[cfg(feature = "track-relations")]
@@ -22,7 +26,9 @@ use stwo::prover::{
 use stwo_constraint_framework::TraceLocationAllocator;
 use tracing::{Level, info, span};
 
-use crate::components::{Components, Traces, gen_interaction_trace, gen_trace};
+use crate::components::{
+    Components, InteractionTraceOverrides, Traces, gen_interaction_trace_with_overrides, gen_trace,
+};
 use crate::public_data::PublicData;
 use crate::relations::{INTERACTION_POW_BITS, Relations};
 use crate::{InteractionClaim, Preprocessing, Proof};
@@ -35,8 +41,50 @@ type PreprocessingReconstructor<B, MC> =
 type CompositionStageFactory<B> =
     for<'a> fn(&'a Components) -> Option<Box<dyn CompositionPolynomialStage<B> + 'a>>;
 type CompositionPrewarmFactory = fn(&Traces) -> Option<std::thread::JoinHandle<bool>>;
+type InteractionPrewarmFactory = fn(&Traces) -> Option<std::thread::JoinHandle<bool>>;
+type InteractionTraceOverrideFactory = fn(&Traces, &Relations) -> InteractionTraceOverrides;
+
+use interaction_overrides::{cpu_interaction_trace_overrides, no_interaction_trace_overrides};
 
 fn no_composition_prewarm(_traces: &Traces) -> Option<std::thread::JoinHandle<bool>> {
+    None
+}
+
+fn no_interaction_prewarm(_traces: &Traces) -> Option<std::thread::JoinHandle<bool>> {
+    None
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+const fn resident_interaction_shape(
+    shape: Option<crate::composition_csp_aot_schema::CspShape>,
+) -> Option<crate::resident_interaction_schema::ResidentShape> {
+    match shape {
+        Some(crate::composition_csp_aot_schema::CspShape::Sha2K) => {
+            Some(crate::resident_interaction_schema::ResidentShape::Sha2K)
+        }
+        Some(crate::composition_csp_aot_schema::CspShape::Keccak2K) => {
+            Some(crate::resident_interaction_schema::ResidentShape::Keccak2K)
+        }
+        None => None,
+    }
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+fn spawn_interaction_prewarm_if_exact(
+    shape: Option<crate::resident_interaction_schema::ResidentShape>,
+    prewarm: fn() -> bool,
+) -> Option<std::thread::JoinHandle<bool>> {
+    shape.map(|_| std::thread::spawn(prewarm))
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+fn cpu_interaction_prewarm(traces: &Traces) -> Option<std::thread::JoinHandle<bool>> {
+    let shape = resident_interaction_shape(crate::riscv_composition_stage::trace_csp_shape(traces));
+    spawn_interaction_prewarm_if_exact(shape, crate::resident_interaction_aot_metal::prewarm)
+}
+
+#[cfg(not(all(feature = "metal", target_os = "macos")))]
+fn cpu_interaction_prewarm(_traces: &Traces) -> Option<std::thread::JoinHandle<bool>> {
     None
 }
 
@@ -102,7 +150,10 @@ pub fn prove_rv32im_cpu(
     config: PcsConfig,
     preprocessing: &Preprocessing,
 ) -> Proof<Blake2sMerkleHasher> {
-    prove_rv32im_backend::<CpuBackend, Blake2sMerkleChannel>(
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    let lookup_aot_prewarm = std::thread::spawn(crate::lookup_interaction_aot_metal::prewarm);
+
+    let proof = prove_rv32im_backend::<CpuBackend, Blake2sMerkleChannel>(
         run_result,
         config,
         preprocessing,
@@ -111,7 +162,13 @@ pub fn prove_rv32im_cpu(
         Components::cpu_provers,
         cpu_composition_stage,
         cpu_composition_prewarm,
-    )
+        cpu_interaction_prewarm,
+        cpu_interaction_trace_overrides,
+    );
+
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    let _ = lookup_aot_prewarm.join();
+    proof
 }
 
 /// Prove an RV32IM execution with any Merkle channel — in particular the
@@ -139,6 +196,8 @@ where
         Components::provers,
         no_simd_composition_stage,
         no_composition_prewarm,
+        no_interaction_prewarm,
+        no_interaction_trace_overrides,
     )
 }
 
@@ -151,6 +210,8 @@ fn prove_rv32im_backend<B, MC>(
     component_provers: for<'a> fn(&'a Components) -> Vec<&'a dyn ComponentProver<B>>,
     composition_stage_factory: CompositionStageFactory<B>,
     composition_prewarm_factory: CompositionPrewarmFactory,
+    interaction_prewarm_factory: InteractionPrewarmFactory,
+    interaction_trace_override_factory: InteractionTraceOverrideFactory,
 ) -> Proof<MC::H>
 where
     B: BackendForChannel<MC>,
@@ -165,6 +226,7 @@ where
     info!("Tracer total_traces: {}", tracer.total_traces());
     let traces = gen_trace(tracer);
     let composition_aot_prewarm = composition_prewarm_factory(&traces);
+    let interaction_aot_prewarm = interaction_prewarm_factory(&traces);
     let log_size = traces.max_log_size();
     info!("Max trace log_size: {log_size}");
     span.exit();
@@ -236,7 +298,13 @@ where
 
     // 10. Interaction trace (LogUp fractions) - only commit if non-empty
     let span = span!(Level::INFO, "Interaction trace").entered();
-    let (interaction_trace, claimed_sum) = gen_interaction_trace(&traces, &relations);
+    if let Some(prewarm) = interaction_aot_prewarm {
+        let ready = prewarm.join().unwrap_or(false);
+        info!("RV32IM exact-shape interaction AOT prewarm complete: ready={ready}");
+    }
+    let interaction_overrides = interaction_trace_override_factory(&traces, &relations);
+    let (interaction_trace, claimed_sum) =
+        gen_interaction_trace_with_overrides(&traces, &relations, interaction_overrides);
     let interaction_log_sizes = interaction_trace
         .iter()
         .map(|col| col.domain.log_size())
@@ -314,5 +382,56 @@ where
         public_data,
         stark_proof: proof,
         interaction_pow,
+    }
+}
+
+#[cfg(all(test, feature = "metal", target_os = "macos"))]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::{resident_interaction_shape, spawn_interaction_prewarm_if_exact};
+    use crate::composition_csp_aot_schema::CspShape;
+    use crate::resident_interaction_schema::ResidentShape;
+
+    static PREWARM_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    fn counted_prewarm() -> bool {
+        PREWARM_CALLS.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+
+    #[test]
+    fn interaction_prewarm_selects_only_exact_csp_shapes() {
+        assert_eq!(resident_interaction_shape(None), None);
+        assert_eq!(
+            resident_interaction_shape(Some(CspShape::Sha2K)),
+            Some(ResidentShape::Sha2K)
+        );
+        assert_eq!(
+            resident_interaction_shape(Some(CspShape::Keccak2K)),
+            Some(ResidentShape::Keccak2K)
+        );
+
+        PREWARM_CALLS.store(0, Ordering::SeqCst);
+        for shape in [CspShape::Sha2K, CspShape::Keccak2K] {
+            for index in 0..shape.trace_logs().len() {
+                let mut mutated = *shape.trace_logs();
+                mutated[index] ^= 1;
+                let resident = resident_interaction_shape(CspShape::from_trace_logs(&mutated));
+                assert_eq!(resident, None);
+                assert!(spawn_interaction_prewarm_if_exact(resident, counted_prewarm).is_none());
+            }
+        }
+        assert_eq!(PREWARM_CALLS.load(Ordering::SeqCst), 0);
+
+        assert!(spawn_interaction_prewarm_if_exact(None, counted_prewarm).is_none());
+        assert_eq!(PREWARM_CALLS.load(Ordering::SeqCst), 0);
+        assert!(
+            spawn_interaction_prewarm_if_exact(Some(ResidentShape::Sha2K), counted_prewarm)
+                .unwrap()
+                .join()
+                .unwrap()
+        );
+        assert_eq!(PREWARM_CALLS.load(Ordering::SeqCst), 1);
     }
 }
