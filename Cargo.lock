@@ -2122,6 +2122,7 @@ dependencies = [
  "quote",
  "rand",
  "runner",
+ "sha2",
  "simd",
  "stwo",
  "stwo-constraint-framework",

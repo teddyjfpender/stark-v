@@ -357,6 +357,14 @@ pub(crate) fn generate_relations(input: &RelationsInput) -> proc_macro2::TokenSt
         quote! { traces.extend(self.#name.into_trace()); }
     });
 
+    // Generate deterministic field-wise counter merges. Component-local
+    // counters can be accumulated in parallel, then folded in canonical
+    // component order without changing the resulting M31 multiplicities.
+    let counters_merge_bodies = preprocessed.iter().map(|prep| {
+        let name = &prep.name;
+        quote! { self.#name.merge(other.#name); }
+    });
+
     // Generate Counters::print_counters() bodies
     let counters_print_bodies = preprocessed.iter().map(|prep| {
         let name = &prep.name;
@@ -441,63 +449,83 @@ pub(crate) fn generate_relations(input: &RelationsInput) -> proc_macro2::TokenSt
 
         /// Generic counter for tracking multiplicities.
         pub struct Counter<T: PreprocessedTable> {
-            pub counts: AlignedVec<u32>,
+            counts: AlignedVec<u32>,
             _marker: PhantomData<T>,
         }
 
         impl<T: PreprocessedTable> Counter<T> {
             pub fn new() -> Self {
-                let size = 1 << T::LOG_SIZE;
-                let mut counts = AlignedVec::with_capacity(size);
-                counts.resize(size, 0);
                 Self {
-                    counts,
+                    // Most component-local counters never touch most lookup
+                    // tables. Allocate a table only on its first non-zero
+                    // contribution; `into_trace` still materializes the
+                    // canonical all-zero column when no contribution exists.
+                    counts: AlignedVec::new(),
                     _marker: PhantomData,
+                }
+            }
+
+            #[inline]
+            fn ensure_allocated(&mut self) {
+                if self.counts.is_empty() {
+                    self.counts.resize(1 << T::LOG_SIZE, 0);
                 }
             }
 
             #[inline]
             pub fn register(&mut self, num: PackedM31, denom: &[PackedM31]) {
                 let num_arr = num.to_array();
-                // Skip lanes with zero numerator before computing indices
+                // A lookup disabled for the entire packed row contributes
+                // nothing. Avoid materializing every table index in that common
+                // case (for example, inactive opcode-specific range checks).
+                if num_arr.iter().all(|n| n.0 == 0) {
+                    return;
+                }
+
                 let indices = T::index(denom);
-                const P: u64 = (1 << 31) - 1;
+                self.ensure_allocated();
+                const P: u32 = (1 << 31) - 1;
                 for (lane, &n) in num_arr.iter().enumerate() {
                     if n.0 == 0 {
                         continue;
                     }
                     let idx = indices[lane];
                     debug_assert!((idx as usize) < self.counts.len(), "index {idx} out of bounds");
-                    self.counts[idx as usize] =
-                        ((self.counts[idx as usize] as u64 + n.0 as u64) % P) as u32;
+                    // Both operands are canonical M31 words, hence their sum is
+                    // below 2P and cannot overflow u32. One conditional
+                    // subtraction is the exact field reduction and avoids a
+                    // scalar remainder in this innermost counter loop.
+                    let sum = self.counts[idx as usize] + n.0;
+                    self.counts[idx as usize] = if sum >= P { sum - P } else { sum };
                 }
             }
 
-            pub fn register_many(&mut self, num: &[PackedM31], denom: &[&[PackedM31]]) {
-                if denom.is_empty() {
+            /// Adds another counter into this one in M31. Taking ownership
+            /// lets the first populated counter become the accumulator without
+            /// copying its table-sized backing allocation.
+            pub fn merge(&mut self, other: Self) {
+                if other.counts.is_empty() {
                     return;
                 }
-                let len = denom[0].len();
-                debug_assert!(num.len() == len, "num length mismatch");
-                debug_assert!(denom.iter().all(|c| c.len() == len), "column length mismatch");
-                const P: u64 = (1 << 31) - 1;
-                for i in 0..len {
-                    let num_arr = num[i].to_array();
-                    let values: Vec<PackedM31> = denom.iter().map(|c| c[i]).collect();
-                    let indices = T::index(&values);
-                    for (lane, &n) in num_arr.iter().enumerate() {
-                        if n.0 == 0 {
-                            continue;
-                        }
-                        let idx = indices[lane];
-                        debug_assert!((idx as usize) < self.counts.len(), "index {idx} out of bounds");
-                        self.counts[idx as usize] =
-                            ((self.counts[idx as usize] as u64 + n.0 as u64) % P) as u32;
-                    }
+                if self.counts.is_empty() {
+                    self.counts = other.counts;
+                    return;
+                }
+
+                assert_eq!(
+                    self.counts.len(),
+                    other.counts.len(),
+                    "cannot merge lookup counters with different table lengths",
+                );
+                const P: u32 = (1 << 31) - 1;
+                for (dst, src) in self.counts.iter_mut().zip(other.counts.iter().copied()) {
+                    let sum = *dst + src;
+                    *dst = if sum >= P { sum - P } else { sum };
                 }
             }
 
-            pub fn into_trace(self) -> ColumnVec<CircleEvaluation<SimdBackend, BaseField, BitReversedOrder>> {
+            pub fn into_trace(mut self) -> ColumnVec<CircleEvaluation<SimdBackend, BaseField, BitReversedOrder>> {
+                self.ensure_allocated();
                 let domain = CanonicCoset::new(T::LOG_SIZE).circle_domain();
                 let col: BaseColumn = self.counts.into();
                 vec![CircleEvaluation::new(domain, col)]
@@ -547,6 +575,13 @@ pub(crate) fn generate_relations(input: &RelationsInput) -> proc_macro2::TokenSt
                 let mut traces = vec![];
                 #(#counters_into_traces)*
                 traces
+            }
+
+            /// Merge a component-local set of multiplicities into the global
+            /// counters. Callers choose the merge order; the generated prover
+            /// uses canonical component declaration order.
+            pub fn merge(&mut self, other: Self) {
+                #(#counters_merge_bodies)*
             }
 
             pub fn print_counters(&self, max_rows: Option<usize>, _max_cols: Option<usize>) {

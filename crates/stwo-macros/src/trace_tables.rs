@@ -261,6 +261,226 @@ pub(crate) struct TraceTablesDef {
     pub(crate) opcodes: Vec<OpcodeDef>,
 }
 
+#[derive(Clone)]
+struct InteractionRelationDef {
+    name: Ident,
+    arity: usize,
+    ordinal: usize,
+}
+
+/// Collect the relation schema in canonical first-use order.  A relation may
+/// be called with fewer values than its declared capacity; retain the maximum
+/// observed arity while every entry records its actual tuple length.
+fn interaction_relations(def: &TraceTablesDef) -> syn::Result<Vec<InteractionRelationDef>> {
+    let mut relations = Vec::<InteractionRelationDef>::new();
+    let mut ordinals = HashMap::<String, usize>::new();
+
+    for opcode in &def.opcodes {
+        for entry in &opcode.lookups.entries {
+            let name = entry.relation.to_string();
+            if let Some(&ordinal) = ordinals.get(&name) {
+                relations[ordinal].arity = relations[ordinal].arity.max(entry.values.len());
+                continue;
+            }
+
+            let ordinal = relations.len();
+            ordinals.insert(name, ordinal);
+            relations.push(InteractionRelationDef {
+                name: entry.relation.clone(),
+                arity: entry.values.len(),
+                ordinal,
+            });
+        }
+    }
+    Ok(relations)
+}
+
+fn append_schema_part(schema: &mut Vec<u8>, part: impl AsRef<[u8]>) {
+    let part = part.as_ref();
+    schema.extend_from_slice(&(part.len() as u64).to_le_bytes());
+    schema.extend_from_slice(part);
+}
+
+fn canonical_interaction_schema(opcode: &OpcodeDef) -> Vec<u8> {
+    let mut schema = Vec::new();
+    append_schema_part(&mut schema, b"stark-v-interaction-program-v1");
+    append_schema_part(&mut schema, opcode.name.to_string());
+    schema.extend_from_slice(&(opcode.lookups.batch as u64).to_le_bytes());
+    append_schema_part(&mut schema, b"sum(alpha^i*value_i)-z");
+    append_schema_part(&mut schema, b"cumulative-fraction-columns");
+    append_schema_part(&mut schema, b"last-column-center-inclusive-prefix-sum");
+    append_schema_part(&mut schema, b"bit-reversed-circle-domain");
+    append_schema_part(&mut schema, b"qm31-coordinate-order-c0-c1-c2-c3");
+
+    for field in &opcode.fields {
+        append_schema_part(&mut schema, field.to_string());
+    }
+    for derived in &opcode.derived {
+        append_schema_part(&mut schema, derived.name.to_string());
+        let expr = &derived.expr;
+        append_schema_part(&mut schema, quote!(#expr).to_string());
+    }
+    for entry in &opcode.lookups.entries {
+        append_schema_part(&mut schema, entry.relation.to_string());
+        let multiplicity = &entry.multiplicity;
+        append_schema_part(&mut schema, quote!(#multiplicity).to_string());
+        schema.extend_from_slice(&(entry.values.len() as u64).to_le_bytes());
+        for value in &entry.values {
+            append_schema_part(&mut schema, quote!(#value).to_string());
+        }
+    }
+    schema
+}
+
+/// SHA-256 is computed only at proc-macro expansion time.  The generated crate
+/// receives a 32-byte constant and no runtime hashing surface.
+pub(crate) fn schema_digest(input: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+
+    Sha256::digest(input).into()
+}
+
+fn generate_interaction_program_schema(def: &TraceTablesDef) -> proc_macro2::TokenStream {
+    let relations = match interaction_relations(def) {
+        Ok(relations) => relations,
+        Err(error) => return error.to_compile_error(),
+    };
+    let relation_ordinals: HashMap<String, usize> = relations
+        .iter()
+        .map(|relation| (relation.name.to_string(), relation.ordinal))
+        .collect();
+
+    let relation_variants = relations.iter().map(|relation| {
+        let variant = format_ident!("{}", to_pascal_case(&relation.name.to_string()));
+        let ordinal = relation.ordinal as u16;
+        quote! { #variant = #ordinal, }
+    });
+    let relation_names = relations.iter().map(|relation| {
+        let variant = format_ident!("{}", to_pascal_case(&relation.name.to_string()));
+        let name = relation.name.to_string();
+        quote! { Self::#variant => #name, }
+    });
+    let relation_arities = relations.iter().map(|relation| {
+        let variant = format_ident!("{}", to_pascal_case(&relation.name.to_string()));
+        let arity = relation.arity;
+        quote! { Self::#variant => #arity, }
+    });
+
+    let mut program_constants = Vec::new();
+    let mut program_names = Vec::new();
+    let mut global_schema = Vec::new();
+    append_schema_part(&mut global_schema, b"stark-v-interaction-program-set-v1");
+    for opcode in &def.opcodes {
+        let constant = format_ident!("{}_PROGRAM", opcode.name.to_string().to_ascii_uppercase());
+        let component_name = opcode.name.to_string();
+        let batch_size = opcode.lookups.batch;
+        let entry_count = opcode.lookups.entries.len();
+        let output_columns = entry_count.div_ceil(batch_size);
+        let coordinate_columns = output_columns * 4;
+        let digest = schema_digest(&canonical_interaction_schema(opcode));
+        let digest_bytes = digest.iter();
+        global_schema.extend_from_slice(&digest);
+
+        let entries = opcode.lookups.entries.iter().map(|entry| {
+            let ordinal = relation_ordinals[&entry.relation.to_string()];
+            let relation = &relations[ordinal];
+            let variant = format_ident!("{}", to_pascal_case(&relation.name.to_string()));
+            let arity = entry.values.len();
+            quote! {
+                InteractionEntry {
+                    relation: RelationOrdinal::#variant,
+                    arity: #arity,
+                },
+            }
+        });
+        let batches = (0..entry_count).step_by(batch_size).map(|first| {
+            let len = (entry_count - first).min(batch_size);
+            quote! { InteractionBatch { first_entry: #first, entry_count: #len }, }
+        });
+
+        program_constants.push(quote! {
+            pub const #constant: InteractionProgram = InteractionProgram {
+                component: #component_name,
+                batch_size: #batch_size,
+                entries: &[#(#entries)*],
+                batches: &[#(#batches)*],
+                output_columns: #output_columns,
+                coordinate_columns: #coordinate_columns,
+                schema_digest: [#(#digest_bytes),*],
+            };
+        });
+        program_names.push(constant);
+    }
+    let global_digest = schema_digest(&global_schema);
+    let global_digest_bytes = global_digest.iter();
+
+    quote! {
+        /// Typed relation identifier.  Ordinals are canonical first-use order
+        /// in the unified `define_air!` lookup AST.
+        #[repr(u16)]
+        #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+        pub enum RelationOrdinal {
+            #(#relation_variants)*
+        }
+
+        impl RelationOrdinal {
+            pub const fn ordinal(self) -> u16 {
+                self as u16
+            }
+
+            pub const fn name(self) -> &'static str {
+                match self {
+                    #(#relation_names)*
+                }
+            }
+
+            pub const fn arity(self) -> usize {
+                match self {
+                    #(#relation_arities)*
+                }
+            }
+        }
+
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub struct InteractionEntry {
+            pub relation: RelationOrdinal,
+            /// Actual tuple arity for this entry; it may be smaller than the
+            /// relation's declared capacity.
+            pub arity: usize,
+        }
+
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub struct InteractionBatch {
+            pub first_entry: usize,
+            pub entry_count: usize,
+        }
+
+        /// Canonical generated LogUp program metadata.  Its executable oracle
+        /// is emitted from the same AST beside the component witness code.
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub struct InteractionProgram {
+            pub component: &'static str,
+            pub batch_size: usize,
+            pub entries: &'static [InteractionEntry],
+            pub batches: &'static [InteractionBatch],
+            pub output_columns: usize,
+            pub coordinate_columns: usize,
+            pub schema_digest: [u8; 32],
+        }
+
+        pub const DENOMINATOR_SEMANTICS: &str = "sum(alpha^i*value_i)-z";
+        pub const COLUMN_SEMANTICS: &str = "cumulative fractions; centered inclusive scan in the final column";
+        pub const STORAGE_SEMANTICS: &str = "bit-reversed circle-domain rows; QM31 coordinates c0,c1,c2,c3";
+        pub const SCHEMA_DIGEST: [u8; 32] = [#(#global_digest_bytes),*];
+
+        #(#program_constants)*
+
+        pub const PROGRAMS: &[InteractionProgram] = &[
+            #(#program_names),*
+        ];
+    }
+}
+
 impl TraceTablesDef {
     /// Build a trace schema from opcode tables and preprocessed relation names.
     pub(crate) fn from_trace(opcodes: Vec<OpcodeDef>, preprocessed: &[RelationDef]) -> Self {
@@ -994,26 +1214,40 @@ fn generate_expr_impl(
     let lookup_method = if opcode.lookups.entries.is_empty() {
         quote! {}
     } else {
-        let mut entry_exprs: Vec<proc_macro2::TokenStream> = Vec::new();
-        for entry in &opcode.lookups.entries {
+        let mut entry_methods: Vec<proc_macro2::TokenStream> = Vec::new();
+        let mut entry_calls: Vec<proc_macro2::TokenStream> = Vec::new();
+        for (index, entry) in opcode.lookups.entries.iter().enumerate() {
+            let method = format_ident!("lookup_entry_{index}");
+            let value_count = entry.values.len();
             let multiplicity = rewrite_expr(&entry.multiplicity, &scope)?;
             let values = entry
                 .values
                 .iter()
                 .map(|value| rewrite_expr(value, &scope))
                 .collect::<syn::Result<Vec<_>>>()?;
-            entry_exprs.push(quote! {
-                (#multiplicity, vec![#(#values),*])
+            entry_methods.push(quote! {
+                #[inline(always)]
+                pub fn #method(&self) -> (T, [T; #value_count]) {
+                    (#multiplicity, [#(#values),*])
+                }
+            });
+            entry_calls.push(quote! {
+                {
+                    let (multiplicity, values) = self.#method();
+                    (multiplicity, values.into_iter().collect())
+                }
             });
         }
         quote! {
+            #(#entry_methods)*
+
             /// LogUp lookup entries declared in `define_trace_tables!`:
             /// `(multiplicity, tuple values)` in declaration order — the
             /// single source for the AIR relation entries, the interaction
             /// trace, and the preprocessed multiplicity registration.
             pub fn lookup_entries(&self) -> Vec<(T, Vec<T>)> {
                 vec![
-                    #(#entry_exprs),*
+                    #(#entry_calls),*
                 ]
             }
         }
@@ -1070,6 +1304,7 @@ pub(crate) fn generate_lookup_macros(
     let columns_struct = column_struct_name(&opcode.name);
     let lookups_macro = format_ident!("{}_lookups", opcode.name);
     let interaction_macro = format_ident!("{}_interaction", opcode.name);
+    let interaction_oracle_macro = format_ident!("{}_interaction_oracle", opcode.name);
     let register_macro = format_ident!("{}_register_multiplicities", opcode.name);
     let batch = opcode.lookups.batch;
     let n_entries = opcode.lookups.entries.len();
@@ -1115,68 +1350,87 @@ pub(crate) fn generate_lookup_macros(
         quote! { $eval.finalize_logup_batched(&vec![#(#assignments),*]); }
     };
 
-    // Witness side: per-row entry evaluation through the same
-    // `lookup_entries()` (via `at(i)`), then fraction columns batched exactly
-    // as the AIR finalization pairs them.
-    let witness_entry_stmts: Vec<_> = opcode
-        .lookups
-        .entries
-        .iter()
-        .enumerate()
-        .map(|(index, entry)| {
-            let relation = &entry.relation;
-            quote! {
-                {
-                    let (multiplicity, values) = &entries[#index];
-                    numerators[#index].push(
-                        stwo::prover::backend::simd::qm31::PackedQM31::from(*multiplicity),
-                    );
-                    denominators[#index].push(stwo_constraint_framework::Relation::combine(
-                        &$relations.#relation,
-                        values,
-                    ));
-                }
-            }
-        })
-        .collect();
-    let mut write_stmts: Vec<proc_macro2::TokenStream> = Vec::new();
+    // Witness side: generate each finalized fraction column directly inside
+    // `LogupTraceGenerator`'s row-band pass. This avoids materializing full
+    // numerator and denominator vectors for every entry and then walking them
+    // again once per output column.
+    let mut fused_frac_arms: Vec<proc_macro2::TokenStream> = Vec::new();
+    let mut oracle_write_stmts: Vec<proc_macro2::TokenStream> = Vec::new();
     let mut index = 0usize;
+    let mut output_col = 0usize;
     while index < n_entries {
         if batch >= 2 && index + 1 < n_entries {
             let (first, second) = (index, index + 1);
-            write_stmts.push(quote! {
+            let first_relation = &opcode.lookups.entries[first].relation;
+            let second_relation = &opcode.lookups.entries[second].relation;
+            let first_method = format_ident!("lookup_entry_{first}");
+            let second_method = format_ident!("lookup_entry_{second}");
+            let fraction = quote! {
+                    let (n0, values0) = row.#first_method();
+                    let (n1, values1) = row.#second_method();
+                    let d0: stwo::prover::backend::simd::qm31::PackedQM31 =
+                        stwo_constraint_framework::Relation::combine(
+                            &$relations.#first_relation,
+                            &values0,
+                        );
+                    let d1: stwo::prover::backend::simd::qm31::PackedQM31 =
+                        stwo_constraint_framework::Relation::combine(
+                            &$relations.#second_relation,
+                            &values1,
+                        );
+                    let n0 = stwo::prover::backend::simd::qm31::PackedQM31::from(n0);
+                    let n1 = stwo::prover::backend::simd::qm31::PackedQM31::from(n1);
+                    (n0 * d1 + n1 * d0, d0 * d1)
+            };
+            fused_frac_arms.push(quote! {
+                #output_col => { #fraction }
+            });
+            oracle_write_stmts.push(quote! {
                 {
                     let mut col = logup_gen.new_col();
-                    for (vec_row, (((n0, d0), n1), d1)) in numerators[#first]
-                        .iter()
-                        .zip(denominators[#first].iter())
-                        .zip(numerators[#second].iter())
-                        .zip(denominators[#second].iter())
-                        .enumerate()
-                    {
-                        col.write_frac(vec_row, *n0 * *d1 + *n1 * *d0, *d0 * *d1);
+                    for vec_row in 0..simd_size {
+                        let row = cols.at(vec_row);
+                        let (numerator, denominator) = { #fraction };
+                        col.write_frac(vec_row, numerator, denominator);
                     }
                     col.finalize_col();
                 }
             });
             index += 2;
         } else {
-            write_stmts.push(quote! {
+            let relation = &opcode.lookups.entries[index].relation;
+            let method = format_ident!("lookup_entry_{index}");
+            let fraction = quote! {
+                    let (numerator, values) = row.#method();
+                    let denominator: stwo::prover::backend::simd::qm31::PackedQM31 =
+                        stwo_constraint_framework::Relation::combine(
+                            &$relations.#relation,
+                            &values,
+                        );
+                    (
+                        stwo::prover::backend::simd::qm31::PackedQM31::from(numerator),
+                        denominator,
+                    )
+            };
+            fused_frac_arms.push(quote! {
+                #output_col => { #fraction }
+            });
+            oracle_write_stmts.push(quote! {
                 {
                     let mut col = logup_gen.new_col();
-                    for (vec_row, (n, d)) in numerators[#index]
-                        .iter()
-                        .zip(denominators[#index].iter())
-                        .enumerate()
-                    {
-                        col.write_frac(vec_row, *n, *d);
+                    for vec_row in 0..simd_size {
+                        let row = cols.at(vec_row);
+                        let (numerator, denominator) = { #fraction };
+                        col.write_frac(vec_row, numerator, denominator);
                     }
                     col.finalize_col();
                 }
             });
             index += 1;
         }
+        output_col += 1;
     }
+    let n_output_cols = output_col;
 
     // Preprocessed multiplicity registration for the marked entries.
     let marked: Vec<(usize, &LookupEntry)> = opcode
@@ -1192,59 +1446,28 @@ pub(crate) fn generate_lookup_macros(
             let _ = $counters;
         }
     } else {
-        let collect_stmts: Vec<_> = marked
+        let register_stmts: Vec<_> = marked
             .iter()
-            .enumerate()
-            .map(|(slot, (entry_index, entry))| {
+            .map(|(entry_index, entry)| {
+                let method = format_ident!("lookup_entry_{entry_index}");
+                let relation = &entry.relation;
                 let n_values = entry.values.len();
                 quote! {
                     {
-                        let (multiplicity, values) = &entries[#entry_index];
-                        multiplicities[#slot].push(*multiplicity);
+                        let (multiplicity, values) = row.#method();
                         debug_assert_eq!(values.len(), #n_values);
-                        for (element, value) in elements[#slot].iter_mut().zip(values.iter()) {
-                            element.push(*value);
-                        }
+                        $counters.#relation.register(multiplicity, &values);
                     }
                 }
             })
             .collect();
-        let element_inits: Vec<_> = marked
-            .iter()
-            .map(|(_, entry)| {
-                let n_values = entry.values.len();
-                quote! { vec![Vec::with_capacity(simd_size); #n_values] }
-            })
-            .collect();
-        let register_stmts: Vec<_> = marked
-            .iter()
-            .enumerate()
-            .map(|(slot, (_, entry))| {
-                let relation = &entry.relation;
-                quote! {
-                    $counters.#relation.register_many(
-                        &multiplicities[#slot],
-                        &elements[#slot]
-                            .iter()
-                            .map(|column| column.as_slice())
-                            .collect::<Vec<_>>(),
-                    );
-                }
-            })
-            .collect();
-        let n_marked = marked.len();
         quote! {
             let cols = #columns_struct::from_iter($trace.iter().map(|eval| &eval.values.data));
             let simd_size = cols.#first_column.len();
-            let mut multiplicities: Vec<Vec<stwo::prover::backend::simd::m31::PackedM31>> =
-                vec![Vec::with_capacity(simd_size); #n_marked];
-            let mut elements: Vec<Vec<Vec<stwo::prover::backend::simd::m31::PackedM31>>> =
-                vec![#(#element_inits),*];
             for i in 0..simd_size {
-                let entries = cols.at(i).lookup_entries();
-                #(#collect_stmts)*
+                let row = cols.at(i);
+                #(#register_stmts)*
             }
-            #(#register_stmts)*
         }
     };
 
@@ -1262,18 +1485,31 @@ pub(crate) fn generate_lookup_macros(
         macro_rules! #interaction_macro {
             ($trace:expr, $relations:expr) => {{
                 let cols = #columns_struct::from_iter($trace.iter().map(|eval| &eval.values.data));
+                let log_size = $trace[0].domain.log_size();
+                let mut logup_gen = stwo_constraint_framework::LogupTraceGenerator::new(log_size);
+                logup_gen.cols_from_fn(#n_output_cols, |output_col, vec_row| {
+                    let row = cols.at(vec_row);
+                    match output_col {
+                        #(#fused_frac_arms,)*
+                        _ => unreachable!("invalid generated LogUp output column"),
+                    }
+                });
+                logup_gen.finalize_last()
+            }};
+        }
+
+        /// Scalar-schedule oracle for the generated interaction program.  It
+        /// intentionally uses the legacy one-column-at-a-time finalization so
+        /// raw `[0, P]` representative parity can be checked independently of
+        /// the fused production schedule.
+        #[macro_export]
+        macro_rules! #interaction_oracle_macro {
+            ($trace:expr, $relations:expr) => {{
+                let cols = #columns_struct::from_iter($trace.iter().map(|eval| &eval.values.data));
                 let simd_size = cols.#first_column.len();
                 let log_size = $trace[0].domain.log_size();
                 let mut logup_gen = stwo_constraint_framework::LogupTraceGenerator::new(log_size);
-                let mut numerators: Vec<Vec<stwo::prover::backend::simd::qm31::PackedQM31>> =
-                    vec![Vec::with_capacity(simd_size); #n_entries];
-                let mut denominators: Vec<Vec<stwo::prover::backend::simd::qm31::PackedQM31>> =
-                    vec![Vec::with_capacity(simd_size); #n_entries];
-                for i in 0..simd_size {
-                    let entries = cols.at(i).lookup_entries();
-                    #(#witness_entry_stmts)*
-                }
-                #(#write_stmts)*
+                #(#oracle_write_stmts)*
                 logup_gen.finalize_last()
             }};
         }
@@ -1919,6 +2155,7 @@ fn generate_trace_tables_content(
         .iter()
         .map(|op| generate_lookup_macros(op, count_opcode_flags(&op.fields) == 0))
         .collect();
+    let interaction_program_schema = generate_interaction_program_schema(def);
 
     quote! {
         // Runner code (existing)
@@ -1936,6 +2173,11 @@ fn generate_trace_tables_content(
             pub use crate::poseidon2::prover_columns::Poseidon2Columns;
 
             #(#prover_columns)*
+        }
+
+        /// Canonical metadata for the generated LogUp interaction programs.
+        pub mod interaction_program {
+            #interaction_program_schema
         }
 
         #(#lookup_macros)*
