@@ -5,12 +5,15 @@
 //! - Verifying proofs (in the same process)
 //! - Measuring proof and preprocessing sizes
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use prover::{prove_rv32im_with_backend, verify_rv32im, BackendReport, PcsConfig, ProverBackend};
 use runner::run_with_input;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::fs;
+use std::io;
 use std::path::PathBuf;
+use std::time::Instant;
 use tracing::{error, info};
 
 /// stark-v benchmark CLI
@@ -29,9 +32,8 @@ enum Command {
         #[arg(long)]
         elf: PathBuf,
 
-        /// Path to input data file (raw bytes, optional)
-        #[arg(long)]
-        input: Option<PathBuf>,
+        #[command(flatten)]
+        input: ProvingInput,
 
         /// Maximum number of cycles before aborting
         #[arg(long, default_value_t = 100_000_000)]
@@ -75,9 +77,8 @@ enum Command {
         #[arg(long)]
         elf: PathBuf,
 
-        /// Path to input data file (raw bytes, optional)
-        #[arg(long)]
-        input: Option<PathBuf>,
+        #[command(flatten)]
+        input: ProvingInput,
 
         /// Maximum number of cycles before aborting
         #[arg(long, default_value_t = 100_000_000)]
@@ -108,6 +109,43 @@ enum Command {
     },
 }
 
+/// Mutually exclusive input sources for proving benchmarks.
+#[derive(Args, Debug, Default)]
+struct ProvingInput {
+    /// Path to input data file (raw bytes)
+    #[arg(long, conflicts_with_all = ["input_u32", "input_pattern_len"])]
+    input: Option<PathBuf>,
+
+    /// Encode one unsigned 32-bit integer as four little-endian bytes (Fib)
+    #[arg(long, conflicts_with_all = ["input", "input_pattern_len"])]
+    input_u32: Option<u32>,
+
+    /// Encode a four-byte LE length followed by bytes `i % 256` (SHA/Keccak)
+    #[arg(long, conflicts_with_all = ["input", "input_u32"])]
+    input_pattern_len: Option<u32>,
+}
+
+impl ProvingInput {
+    fn load(&self) -> io::Result<Vec<u8>> {
+        match (&self.input, self.input_u32, self.input_pattern_len) {
+            (Some(path), None, None) => fs::read(path),
+            (None, Some(value), None) => Ok(value.to_le_bytes().to_vec()),
+            (None, None, Some(length)) => {
+                let length = length as usize;
+                let mut input = Vec::with_capacity(4 + length);
+                input.extend_from_slice(&(length as u32).to_le_bytes());
+                input.extend((0..length).map(|index| (index & 0xff) as u8));
+                Ok(input)
+            }
+            (None, None, None) => Ok(vec![]),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "benchmark input sources are mutually exclusive",
+            )),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 enum BackendArg {
     Simd,
@@ -133,10 +171,29 @@ struct ProveMetrics {
     cycles: u64,
     /// Exact postcard-serialized proof size in bytes
     proof_size_bytes: usize,
+    /// SHA-256 of the exact postcard-serialized proof bytes
+    proof_sha256: String,
     /// Whether verification succeeded
     verified: bool,
+    /// Guest execution wall time
+    run_seconds: f64,
+    /// Preprocessing wall time
+    preprocess_seconds: f64,
+    /// Proof generation wall time
+    prove_seconds: f64,
+    /// Verification wall time, or exactly zero when verification was skipped
+    verify_seconds: f64,
+    /// End-to-end wall time from guest execution through verification
+    total_seconds: f64,
     /// Requested backend and observed dispatch evidence
     backend: BackendReport,
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// Metrics collected during VM run only
@@ -178,7 +235,7 @@ fn main() {
         } => {
             run_prove(
                 &elf,
-                input.as_ref(),
+                &input,
                 max_cycles,
                 metrics_out.as_ref(),
                 skip_verify,
@@ -204,7 +261,7 @@ fn main() {
         } => {
             run_prove(
                 &elf,
-                input.as_ref(),
+                &input,
                 max_cycles,
                 metrics_out.as_ref(),
                 false,
@@ -294,7 +351,7 @@ fn run_only(
 
 fn run_prove(
     elf: &PathBuf,
-    input: Option<&PathBuf>,
+    input: &ProvingInput,
     max_cycles: u64,
     metrics_out: Option<&PathBuf>,
     skip_verify: bool,
@@ -309,20 +366,19 @@ fn run_prove(
         }
     };
 
-    // Load input if provided
-    let input_bytes = match input {
-        Some(path) => match fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                error!(path = ?path, "Failed to read input file: {e}");
-                std::process::exit(1);
-            }
-        },
-        None => vec![],
+    let input_bytes = match input.load() {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            error!(path = ?input.input.as_ref(), "Failed to prepare guest input: {e}");
+            std::process::exit(1);
+        }
     };
+
+    let total_started = Instant::now();
 
     // Run the guest program
     info!("Running guest program...");
+    let run_started = Instant::now();
     let run_result = match run_with_input(&elf_bytes, &input_bytes, max_cycles) {
         Ok(result) => result,
         Err(e) => {
@@ -330,6 +386,7 @@ fn run_prove(
             std::process::exit(1);
         }
     };
+    let run_seconds = run_started.elapsed().as_secs_f64();
 
     let cycles = run_result.cycles;
     info!("Guest program completed with {} cycles", cycles);
@@ -338,9 +395,12 @@ fn run_prove(
     let config = PcsConfig::default();
 
     info!("Preprocessing...");
+    let preprocess_started = Instant::now();
     let preprocessed = prover::preprocess(config);
+    let preprocess_seconds = preprocess_started.elapsed().as_secs_f64();
 
     info!("Generating proof...");
+    let prove_started = Instant::now();
     let outcome = match prove_rv32im_with_backend(run_result, config, &preprocessed, backend.into())
     {
         Ok(outcome) => outcome,
@@ -349,16 +409,19 @@ fn run_prove(
             std::process::exit(1);
         }
     };
-    let proof_size_bytes = postcard::to_allocvec(&outcome.proof)
-        .expect("postcard proof serialization must succeed")
-        .len();
+    let prove_seconds = prove_started.elapsed().as_secs_f64();
+    let proof_bytes =
+        postcard::to_allocvec(&outcome.proof).expect("postcard proof serialization must succeed");
+    let proof_size_bytes = proof_bytes.len();
+    let proof_sha256 = sha256_hex(&proof_bytes);
     let backend_report = outcome.backend_report;
     let proof = outcome.proof;
 
     // Verify if not skipped
-    let verified = if !skip_verify {
+    let (verified, verify_seconds) = if !skip_verify {
         info!("Verifying proof...");
-        match verify_rv32im(proof, config, &preprocessed) {
+        let verify_started = Instant::now();
+        let verified = match verify_rv32im(proof, config, &preprocessed) {
             Ok(()) => {
                 info!("Proof verified successfully");
                 true
@@ -367,17 +430,25 @@ fn run_prove(
                 error!("Proof verification failed: {e}");
                 false
             }
-        }
+        };
+        (verified, verify_started.elapsed().as_secs_f64())
     } else {
-        info!("Skipping verification");
-        false
+        info!("Skipping verification (--skip-verify): verified=false, verify_seconds=0");
+        (false, 0.0)
     };
+    let total_seconds = total_started.elapsed().as_secs_f64();
 
     // Output metrics
     let metrics = ProveMetrics {
         cycles,
         proof_size_bytes,
+        proof_sha256,
         verified,
+        run_seconds,
+        preprocess_seconds,
+        prove_seconds,
+        verify_seconds,
+        total_seconds,
         backend: backend_report,
     };
 
@@ -399,6 +470,25 @@ mod tests {
         match cli.command {
             Command::Prove { backend, .. } | Command::Bench { backend, .. } => backend,
             _ => panic!("expected proving command"),
+        }
+    }
+
+    fn selected_input(args: &[&str]) -> ProvingInput {
+        let cli = Cli::try_parse_from(args).expect("CLI should parse");
+        match cli.command {
+            Command::Prove { input, .. } | Command::Bench { input, .. } => input,
+            _ => panic!("expected proving command"),
+        }
+    }
+
+    fn backend_report() -> BackendReport {
+        BackendReport {
+            requested: ProverBackend::MetalPrefer,
+            actual: prover::ActualProverBackend::CpuHybridMetal,
+            fallback_reason: None,
+            device_name: Some("Test GPU".to_owned()),
+            successful_submissions: 7,
+            failed_submissions: 0,
         }
     }
 
@@ -460,27 +550,113 @@ mod tests {
     }
 
     #[test]
-    fn prove_metrics_serialize_exact_size_and_backend_evidence() {
+    fn deterministic_u32_input_is_little_endian_for_prove_and_bench() {
+        for command in ["prove", "bench"] {
+            let input = selected_input(&[
+                "stark-v-bench",
+                command,
+                "--elf",
+                "guest.elf",
+                "--input-u32",
+                "305419896",
+            ]);
+            assert_eq!(input.load().unwrap(), [0x78, 0x56, 0x34, 0x12]);
+        }
+    }
+
+    #[test]
+    fn deterministic_pattern_input_has_length_prefix_and_wrapping_bytes() {
+        let input = selected_input(&[
+            "stark-v-bench",
+            "bench",
+            "--elf",
+            "guest.elf",
+            "--input-pattern-len",
+            "260",
+        ])
+        .load()
+        .unwrap();
+        assert_eq!(&input[..4], &260u32.to_le_bytes());
+        assert_eq!(input.len(), 264);
+        assert_eq!(&input[4..8], &[0, 1, 2, 3]);
+        assert_eq!(&input[4 + 255..4 + 260], &[255, 0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn proving_input_sources_are_mutually_exclusive() {
+        for command in ["prove", "bench"] {
+            for conflicting in [
+                vec!["--input", "input.bin", "--input-u32", "7"],
+                vec!["--input", "input.bin", "--input-pattern-len", "7"],
+                vec!["--input-u32", "7", "--input-pattern-len", "7"],
+            ] {
+                let mut args = vec!["stark-v-bench", command, "--elf", "guest.elf"];
+                args.extend(conflicting);
+                assert!(
+                    Cli::try_parse_from(args).is_err(),
+                    "{command} accepted conflicting input sources"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn proof_sha256_hashes_exact_serialized_bytes() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn prove_metrics_serialize_phases_hash_and_backend_evidence() {
         let metrics = ProveMetrics {
             cycles: 42,
             proof_size_bytes: 1234,
+            proof_sha256: "ab".repeat(32),
             verified: true,
-            backend: BackendReport {
-                requested: ProverBackend::MetalPrefer,
-                actual: prover::ActualProverBackend::CpuHybridMetal,
-                fallback_reason: None,
-                device_name: Some("Test GPU".to_owned()),
-                successful_submissions: 7,
-                failed_submissions: 0,
-            },
+            run_seconds: 0.125,
+            preprocess_seconds: 0.25,
+            prove_seconds: 0.5,
+            verify_seconds: 0.0625,
+            total_seconds: 1.0,
+            backend: backend_report(),
         };
 
         let json = serde_json::to_value(metrics).expect("metrics should serialize");
+        assert_eq!(json["cycles"], 42);
         assert_eq!(json["proof_size_bytes"], 1234);
+        assert_eq!(json["proof_sha256"], "ab".repeat(32));
+        assert_eq!(json["verified"], true);
+        assert_eq!(json["run_seconds"], 0.125);
+        assert_eq!(json["preprocess_seconds"], 0.25);
+        assert_eq!(json["prove_seconds"], 0.5);
+        assert_eq!(json["verify_seconds"], 0.0625);
+        assert_eq!(json["total_seconds"], 1.0);
         assert_eq!(json["backend"]["requested"], "MetalPrefer");
         assert_eq!(json["backend"]["actual"], "CpuHybridMetal");
         assert_eq!(json["backend"]["device_name"], "Test GPU");
         assert_eq!(json["backend"]["successful_submissions"], 7);
         assert_eq!(json["backend"]["failed_submissions"], 0);
+    }
+
+    #[test]
+    fn skipped_verification_metrics_are_explicit() {
+        let metrics = ProveMetrics {
+            cycles: 1,
+            proof_size_bytes: 2,
+            proof_sha256: "00".repeat(32),
+            verified: false,
+            run_seconds: 0.1,
+            preprocess_seconds: 0.2,
+            prove_seconds: 0.3,
+            verify_seconds: 0.0,
+            total_seconds: 0.6,
+            backend: backend_report(),
+        };
+
+        let json = serde_json::to_value(metrics).expect("metrics should serialize");
+        assert_eq!(json["verified"], false);
+        assert_eq!(json["verify_seconds"], 0.0);
     }
 }

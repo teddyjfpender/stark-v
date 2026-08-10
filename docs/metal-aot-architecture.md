@@ -100,11 +100,14 @@ stack in which each change is independently testable:
 1. backend primitives, backend selection, and proof-scoped fail-closed
    telemetry;
 2. guest input handling and Keccak changes;
-3. exact SHA/Keccak composition AOT;
-4. generated interaction plumbing, with no Metal runtime;
-5. interaction workload specifications and generated artifacts;
-6. checked interaction executors and exact SHA/Keccak placement;
-7. benchmark and documentation updates.
+3. the mechanical generated composition bundle;
+4. exact SHA/Keccak composition AOT, with no generated files in its diff;
+5. generated interaction plumbing, with no Metal runtime;
+6. the mechanical generated interaction bundles;
+7. interaction workload specifications, with no generated files in their
+   diff;
+8. checked interaction executors and exact SHA/Keccak placement;
+9. benchmark tooling and the final evidence report.
 
 Generated-only changes are isolated from generator changes. A generator PR
 contains a compact representative fixture and semantic differential tests; its
