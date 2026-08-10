@@ -14,7 +14,7 @@ use stwo_constraint_framework::preprocessed_columns::PreProcessedColumnId;
 pub(crate) use arena::{Arena, BaseNode, ExtNode};
 pub(crate) use evaluator::DagEvaluator;
 #[cfg(test)]
-pub(crate) use interpreter::{DagInterpreterInputs, interpret_constraints};
+pub(crate) use interpreter::{DagInterpreterInputs, interpret_constraints, interpret_fractions};
 pub(crate) use value::{BaseId, DagBase, DagExt, ExtId};
 
 /// A raw LogUp fraction captured before the framework batches it.

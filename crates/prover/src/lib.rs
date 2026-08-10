@@ -98,6 +98,22 @@ mod composition_csp_aot_schema;
 #[cfg(any(test, all(feature = "metal", target_os = "macos")))]
 #[cfg_attr(not(all(feature = "metal", target_os = "macos")), allow(dead_code))]
 mod composition_schedule;
+#[cfg(test)]
+mod lookup_interaction_aot_codegen;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../generated/interaction-lookup-manifest.rs"]
+mod lookup_interaction_aot_manifest;
+#[cfg(test)]
+mod lookup_interaction_aot_schema;
+#[cfg(test)]
+#[allow(dead_code, unused_imports)]
+#[path = "../generated/interaction-hot10-manifest.rs"]
+mod resident_interaction_aot_manifest;
+#[cfg(test)]
+mod resident_interaction_codegen;
+#[cfg(test)]
+mod resident_interaction_schema;
 
 pub use backend_selection::{
     ActualProverBackend, BackendReport, BackendSelectionError, ProveOutcome, ProverBackend,

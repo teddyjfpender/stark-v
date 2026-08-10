@@ -97,15 +97,14 @@ no new executor architecture.
 No mergeable pull request may combine all layers. The work is submitted as a
 stack in which each change is independently testable:
 
-1. STWO backend primitives and the pinned dependency update;
-2. backend selection and proof-scoped fail-closed telemetry;
-3. guest input handling and Keccak changes, independently;
-4. macro refactoring with no prover-placement behavior change;
-5. typed AOT IR, manifest contract, and generator;
-6. checked Metal executor and fixed lookup workload;
-7. exact SHA/Keccak interaction workload;
-8. exact SHA/Keccak composition workload;
-9. benchmark and documentation updates.
+1. backend primitives, backend selection, and proof-scoped fail-closed
+   telemetry;
+2. guest input handling and Keccak changes;
+3. exact SHA/Keccak composition AOT;
+4. generated interaction plumbing, with no Metal runtime;
+5. interaction workload specifications and generated artifacts;
+6. checked interaction executors and exact SHA/Keccak placement;
+7. benchmark and documentation updates.
 
 Generated-only changes are isolated from generator changes. A generator PR
 contains a compact representative fixture and semantic differential tests; its
