@@ -1,0 +1,5 @@
+# Generated AOT sources are reproducible build artifacts. Keep them available
+# for bootstrapping until the generator is extracted from the prover crate, but
+# collapse them in GitHub reviews and exclude them from language statistics.
+crates/prover/generated/composition-csp/** linguist-generated=true
+crates/prover/generated/*-manifest.rs linguist-generated=true
