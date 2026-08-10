@@ -3,7 +3,7 @@
 Everything below this directory except this README is generated. Do not edit
 the MSL fragments or Rust manifests directly.
 
-The checked-in bundle is a temporary bootstrap boundary: the generator
+The checked-in bundles are a temporary bootstrap boundary: the generator
 currently evaluates live AIR implemented in the `prover` crate, while Cargo
 must compile the Metal source before it can compile that crate with the `metal`
 feature. The intended architecture extracts capture and lowering into a build
