@@ -2,13 +2,26 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-const VERIFY_TESTS: &[&str] =
-    &["composition_csp_aot_codegen::tests::committed_artifacts_are_reproducible"];
+const VERIFY_TESTS: &[&str] = &[
+    "composition_csp_aot_codegen::tests::committed_artifacts_are_reproducible",
+    "resident_interaction_codegen::tests::production_generated_artifacts_are_current",
+    "lookup_interaction_aot_codegen::checked_in_lookup_aot_artifacts_are_current",
+];
 
-const GENERATE_TESTS: &[(&str, Option<(&str, &str)>)] = &[(
-    "composition_csp_aot_codegen::tests::regenerate_committed_artifacts",
-    Some(("UPDATE_CSP_AOT", "1")),
-)];
+const GENERATE_TESTS: &[(&str, Option<(&str, &str)>)] = &[
+    (
+        "composition_csp_aot_codegen::tests::regenerate_committed_artifacts",
+        Some(("UPDATE_CSP_AOT", "1")),
+    ),
+    (
+        "resident_interaction_codegen::tests::regenerate_production_artifacts",
+        None,
+    ),
+    (
+        "lookup_interaction_aot_codegen::regenerate_lookup_aot_artifacts",
+        None,
+    ),
+];
 
 fn main() -> ExitCode {
     let args = env::args().skip(1).collect::<Vec<_>>();

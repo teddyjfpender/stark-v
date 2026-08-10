@@ -1,5 +1,6 @@
 //! Independent scalar interpreter for bounded typed-DAG differentials.
 
+use stwo::core::Fraction;
 use stwo::core::fields::m31::{BaseField, P};
 use stwo::core::fields::qm31::SecureField;
 
@@ -36,6 +37,50 @@ pub(crate) fn interpret_constraints(
                 .ok_or_else(|| "constraint root is out of bounds".to_owned())
         })
         .collect()
+}
+
+pub(crate) fn interpret_fractions(
+    program: &DagProgram,
+    inputs: &DagInterpreterInputs<'_>,
+) -> Result<
+    (
+        Vec<Fraction<SecureField, SecureField>>,
+        Vec<Fraction<SecureField, SecureField>>,
+    ),
+    String,
+> {
+    let (_, ext_values) = interpret_values(program, inputs)?;
+    let resolve = |fraction: &super::CapturedFraction| {
+        let numerator = ext_values
+            .get(fraction.numerator.index())
+            .copied()
+            .ok_or_else(|| "fraction numerator root is out of bounds".to_owned())?;
+        let denominator = ext_values
+            .get(fraction.denominator.index())
+            .copied()
+            .ok_or_else(|| "fraction denominator root is out of bounds".to_owned())?;
+        Ok::<Fraction<SecureField, SecureField>, String>(Fraction::new(numerator, denominator))
+    };
+    let fractions = program
+        .fractions
+        .iter()
+        .map(resolve)
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut batches = Vec::with_capacity(program.batches.len());
+    let mut start = 0usize;
+    for batch in &program.batches {
+        let end = start + batch.fractions.len();
+        let mut values = fractions[start..end].iter().cloned();
+        let first = values
+            .next()
+            .ok_or_else(|| "empty captured fraction batch".to_owned())?;
+        batches.push(values.fold(first, |sum, value| sum + value));
+        start = end;
+    }
+    if start != fractions.len() {
+        return Err("captured batches do not cover all fractions".into());
+    }
+    Ok((fractions, batches))
 }
 
 fn interpret_values(
