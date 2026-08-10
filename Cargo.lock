@@ -1066,6 +1066,7 @@ name = "guest-lib"
 version = "0.1.0"
 dependencies = [
  "k256",
+ "keccak 0.1.5",
  "postcard",
  "serde",
  "sha2",
@@ -1559,6 +1560,7 @@ dependencies = [
  "debug-utils",
  "divan",
  "itertools 0.13.0",
+ "metal",
  "mimalloc",
  "num-traits",
  "paste",
@@ -2614,6 +2616,10 @@ name = "windows_x86_64_msvc"
 version = "0.53.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6bbff5f0aada427a1e5a6da5f1f98158182f26556f345ac9e04d36d0ebed650"
+
+[[package]]
+name = "xtask"
+version = "0.0.1"
 
 [[package]]
 name = "zerocopy"

@@ -15,11 +15,14 @@ use stwo::prover::backend::{BackendForChannel, CpuBackend};
 use stwo::prover::poly::BitReversedOrder;
 use stwo::prover::poly::circle::CircleEvaluation;
 use stwo::prover::vcs_lifted::prover::MerkleProverLifted;
-use stwo::prover::{CommitmentSchemeProver, CommitmentTreeProver, ComponentProver, Poly, prove};
+use stwo::prover::{
+    CommitmentSchemeProver, CommitmentTreeProver, ComponentProver, CompositionPolynomialStage,
+    Poly, prove_with_composition_stage,
+};
 use stwo_constraint_framework::TraceLocationAllocator;
 use tracing::{Level, info, span};
 
-use crate::components::{Components, gen_interaction_trace, gen_trace};
+use crate::components::{Components, Traces, gen_interaction_trace, gen_trace};
 use crate::public_data::PublicData;
 use crate::relations::{INTERACTION_POW_BITS, Relations};
 use crate::{InteractionClaim, Preprocessing, Proof};
@@ -29,6 +32,48 @@ type EvaluationConverter<B> = fn(Vec<BaseEvaluation<SimdBackend>>) -> Vec<BaseEv
 type CachedCommitment<B, H> = (Vec<Poly<B>>, MerkleProverLifted<B, H>);
 type PreprocessingReconstructor<B, MC> =
     fn(&Preprocessing<<MC as MerkleChannel>::H>) -> CachedCommitment<B, <MC as MerkleChannel>::H>;
+type CompositionStageFactory<B> =
+    for<'a> fn(&'a Components) -> Option<Box<dyn CompositionPolynomialStage<B> + 'a>>;
+type CompositionPrewarmFactory = fn(&Traces) -> Option<std::thread::JoinHandle<bool>>;
+
+fn no_composition_prewarm(_traces: &Traces) -> Option<std::thread::JoinHandle<bool>> {
+    None
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+fn cpu_composition_prewarm(traces: &Traces) -> Option<std::thread::JoinHandle<bool>> {
+    let shape = crate::riscv_composition_stage::trace_csp_shape(traces)?;
+    Some(std::thread::spawn(move || {
+        crate::composition_aot_metal::prewarm_csp(shape)
+    }))
+}
+
+#[cfg(not(all(feature = "metal", target_os = "macos")))]
+fn cpu_composition_prewarm(_traces: &Traces) -> Option<std::thread::JoinHandle<bool>> {
+    None
+}
+
+fn no_simd_composition_stage(
+    _components: &Components,
+) -> Option<Box<dyn CompositionPolynomialStage<SimdBackend> + '_>> {
+    None
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+fn cpu_composition_stage(
+    components: &Components,
+) -> Option<Box<dyn CompositionPolynomialStage<CpuBackend> + '_>> {
+    Some(Box::new(
+        crate::riscv_composition_stage::RiscvCompositionStage::new(components),
+    ))
+}
+
+#[cfg(not(all(feature = "metal", target_os = "macos")))]
+fn cpu_composition_stage(
+    _components: &Components,
+) -> Option<Box<dyn CompositionPolynomialStage<CpuBackend> + '_>> {
+    None
+}
 
 /// Prove execution of an RV32IM program.
 ///
@@ -64,6 +109,8 @@ pub fn prove_rv32im_cpu(
         crate::backend_bridge::simd_circle_evaluations_to_cpu,
         Preprocessing::to_cpu_commitment_tree,
         Components::cpu_provers,
+        cpu_composition_stage,
+        cpu_composition_prewarm,
     )
 }
 
@@ -90,6 +137,8 @@ where
         |evaluations| evaluations,
         Preprocessing::to_commitment_tree,
         Components::provers,
+        no_simd_composition_stage,
+        no_composition_prewarm,
     )
 }
 
@@ -100,6 +149,8 @@ fn prove_rv32im_backend<B, MC>(
     convert_evaluations: EvaluationConverter<B>,
     reconstruct_preprocessing: PreprocessingReconstructor<B, MC>,
     component_provers: for<'a> fn(&'a Components) -> Vec<&'a dyn ComponentProver<B>>,
+    composition_stage_factory: CompositionStageFactory<B>,
+    composition_prewarm_factory: CompositionPrewarmFactory,
 ) -> Proof<MC::H>
 where
     B: BackendForChannel<MC>,
@@ -113,6 +164,7 @@ where
     let tracer = run_result.tracer;
     info!("Tracer total_traces: {}", tracer.total_traces());
     let traces = gen_trace(tracer);
+    let composition_aot_prewarm = composition_prewarm_factory(&traces);
     let log_size = traces.max_log_size();
     info!("Max trace log_size: {log_size}");
     span.exit();
@@ -235,10 +287,25 @@ where
         }
     }
 
+    // Main-trace evaluations are no longer needed after interaction generation
+    // and the optional relation audit. Releasing them here bounds peak RSS.
+    drop(traces);
+
     // 13. Generate proof
     let span = span!(Level::INFO, "Prove").entered();
-    let proof = prove(&component_provers(&components), channel, commitment_scheme)
-        .expect("Proof generation failed");
+    if let Some(prewarm) = composition_aot_prewarm {
+        let ready = prewarm.join().unwrap_or(false);
+        info!("RV32IM exact-shape composition AOT prewarm complete: ready={ready}");
+    }
+    let component_provers = component_provers(&components);
+    let composition_stage = composition_stage_factory(&components);
+    let proof = prove_with_composition_stage(
+        &component_provers,
+        channel,
+        commitment_scheme,
+        composition_stage.as_deref(),
+    )
+    .expect("Proof generation failed");
     span.exit();
 
     Proof {

@@ -10,6 +10,7 @@ members = [
   "crates/stwo-macros",
   "crates/sdk",
   "crates/simd",
+  "crates/xtask",
   "guest/guest-lib",
 ]
 exclude = ["guest/guest-bin"]
